@@ -23,6 +23,7 @@ int loot_aim(const float eye[3], const float dir[3], float *along, const char **
 // (items.h) and name for the container menu (2); locked (0, a notice)
 int loot_activate(int target, int *handle, const char **name);
 // (testing) The nearest loose item by its name: its target for loot_activate (at: where), or -1
+void loot_list(void); // (a test's: every container and loose thing here, logged by name)
 int loot_find(const char *name, const float near[3], float at[3]);
 // A lock just picked (lockpick.c's target): it stays open; the container opens (as
 // loot_activate)

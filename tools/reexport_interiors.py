@@ -23,6 +23,8 @@ def main():
     models.resume()
     inside = interiors.Exporter(lo, cells, models, StringTables(lo), E.entry_for_ref)
     inside.items = items.Database(lo, StringTables(lo))
+    inside.items.resume(pack)  # (the pack's own item, list and container numbers: the interiors point into them)
+    counts = (len(inside.items.items), len(inside.items.lists), len(inside.items.containers))
     import worlds
     inside.cities = worlds.cities_only(lo)
     have = [n.split("\t")[0] for n in open(os.path.join(pack, "interiors", "interiors.txt")).read().splitlines()]
@@ -31,6 +33,9 @@ def main():
     names = [(inside.inner[cg]["cell"].editor_id() or "").lower() for cg in order]
     if names != have:  # (the numbers must be the pack's: doors lead by them)
         sys.exit("the interiors' order differs from the pack's interiors.txt - run reexport.py")
+    grown = (len(inside.items.items), len(inside.items.lists), len(inside.items.containers))
+    if grown != counts:  # (a thing the pack's items.txt doesn't have: its numbers would point at nothing)
+        sys.exit(f"these interiors need items the pack's items.txt lacks ({counts} -> {grown}) - run reexport.py")
     E.write_model_table(models, pack)
     inside.bake(pack)
     print("done", sorted(only), round(time.time() - t0), "s")

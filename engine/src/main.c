@@ -278,6 +278,7 @@ static const float INTERIOR_REACH_M[PERF_LEVELS] = {32.0f, 40.0f, 50.0f, 60.0f};
 #define GOVERN_FAST_S (1.0f / 27.0f)  // ...and room to spare under this
 #define GOVERN_WAIT_S 2.0f            // (judged over this long)
 #define GOVERN_STEPS 4
+#define INSIDE_CREATURES 12 // (a dungeon's creatures about at once, whatever the governor's step)
 #define TRI_BUDGET 160000u        // more of the world's triangles than this a frame - the Vita's GPU at its limit (the Blue
 #define GOVERN_QUICK_S 0.3f       //  Palace sent 328 thousand: 11 fps) - and slow: a step in at once, not after 2 s each
 static int govern_step; // 0: as the setting has it; each a step nearer
@@ -303,8 +304,11 @@ static void apply_profile(int level, int city, int inside) {
 	if (govern_step) { // (the governor's: nearer fog, a nearer reach for full detail and people)
 		city_p.fog_m = (city_p.fog_m > 0.0f ? city_p.fog_m : terrain_far_radius() * CELL_SIZE_M - 20.0f) * g;
 		city_p.near_m *= g;
-		city_p.creatures = (int)(city_p.creatures * g + 0.5f) > 2 ? (int)(city_p.creatures * g + 0.5f) : 2;
+		if (!inside) // (a dungeon's draugr and bandits are its rooms: the rest would wait unseen at their spots)
+			city_p.creatures = (int)(city_p.creatures * g + 0.5f) > 2 ? (int)(city_p.creatures * g + 0.5f) : 2;
 	}
+	if (inside && city_p.creatures < INSIDE_CREATURES) // (Ustengrav Depths' hall: more than 6 at once - and inside
+		city_p.creatures = INSIDE_CREATURES;          //  the frame is the GPU's, a creature 0.1 ms of the game's)
 	if (inside) // (a great hall - the Blue Palace, Dragonsreach: textures a step smaller, as in a city)
 		city_p.texture_dim = city_p.texture_dim ? (city_p.texture_dim > 128 ? city_p.texture_dim / 2 : 128) : 512;
 	if (opening) // (Helgen in the opening: a step smaller again - video memory ran out twice on the ride and the frames after
@@ -312,7 +316,8 @@ static void apply_profile(int level, int city, int inside) {
 		city_p.texture_dim = city_p.texture_dim > 512 ? city_p.texture_dim / 2 : 256; // (never under 256: with memory short
 		// too it went to 128 - Helgen's walls a smear, and no more memory for it, Nov 10)
 	objects_set_texture_cap(city_p.texture_dim);
-	interior_set_draw_cap(INTERIOR_REACH_M[level] * g);
+	interior_set_draw_cap(INTERIOR_REACH_M[level] * (inside ? 1.0f : g)); // (inside, not the governor's: its fog came in
+	// and went out with each step - a hall's far walls grey at a half turn and back at the next, Nov 14)
 	objects_set_view_limit(city ? city_p.fog_m + 5.0f : 0.0f); // (past the fog: not even sent to the GPU)
 	actors_set_city(city || inside); // (a crowd posed less often: the nearest every frame, the rest in turn)
 	const Profile *p = &city_p;
@@ -4364,6 +4369,8 @@ int main(void) {
 				livearea_wait = 3;
 			} else if (act.kind == AT_HOUR) { // ("hour 6.5": the time of day)
 				lighting_set_hours((float)atof(act.arg));
+			} else if (act.kind == AT_LOOTLIST) { // ("lootlist": every container and loose thing here, by name)
+				loot_list();
 			} else if (act.kind == AT_HUD) { // ("hud off" / "hud on")
 				test_no_hud = !strcmp(act.arg, "off");
 			} else if (act.kind == AT_MEASURE) { // ("measure": Options' Measure, here)

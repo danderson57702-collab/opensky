@@ -311,6 +311,15 @@ void loot_exterior(int cx, int cy) {
 }
 
 // Targets: containers 0.., loose items MAX_CONTAINERS + i
+void loot_list(void) { // (a test's "lootlist": every container and loose thing here, by name - the names checked)
+	for (int i = 0; i < container_count; i++)
+		game_log("lootlist: container '%s' at %.1f %.1f %.1f", items_container_name(containers[i].container), containers[i].centre[0],
+		         containers[i].centre[1], containers[i].centre[2]);
+	for (int i = 0; i < loose_count; i++)
+		if (!loose[i].harvest)
+			game_log("lootlist: item '%s' at %.1f %.1f %.1f", items_name(loose[i].item), loose[i].t[0], loose[i].t[1], loose[i].t[2]);
+}
+
 int loot_find(const char *name, const float near[3], float at[3]) {
 	int best = -1;
 	float best_d = 1e9f;
