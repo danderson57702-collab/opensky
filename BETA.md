@@ -93,8 +93,7 @@ What helps most:
 
 - This is a beta of an engine in progress: the main quest plays through, many side quests don't
   exist yet, and performance on the Vita is still being worked on.
-- `opensky.vpk` is the older-style build (OSKY00001, through vitaGL). It needs
-  `ur0:data/libshacccg.suprx` on the Vita (the ShaRKF00D app extracts it from your console); the
-  native one doesn't. Both use the same data and the same saves.
+- Beta 3's program is a new app (OSKY00003) beside beta 2's. It shares beta 2's saves and settings;
+  once it runs well for you, the beta-2 app can be deleted in VitaShell (not `ux0:data/opensky_saves`).
 - OpenSKY is not affiliated with or endorsed by Bethesda Softworks or ZeniMax Media. You need to
   own the game; nothing here gives it to you.

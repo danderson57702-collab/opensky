@@ -1,18 +1,22 @@
 # OpenSKY beta 3
 
+> **Updated Dec 20:** `OpenSKY_Native.vpk` was replaced with a fix: followers (Lydia) no longer climb walls into the
+> sky during dragon fights, and no longer go for a dragon still in the air. The older-style `opensky.vpk` was
+> removed, so there is now one program. If you downloaded beta 3 earlier, download `OpenSKY_Native.vpk` again and
+> install it over the old one (your data doesn't need remaking).
+
 **New install:** a single installer for Windows and Mac with a checklist. It makes the data,
 copies it to the Vita (checking every file), and installs the program. See **BETA.md**.
 
 **Make the data again.** Almost every step changed since beta 2, so run the new installer from the
 same folder as the old one and choose *Make the data*. It redoes the changed parts (most of it this
-time: an hour or two), then *Copy to the Vita* copies only what changed.
+time: about an hour), then *Copy to the Vita* copies only what changed.
 
 ## Downloads
 
 | File | What |
 |---|---|
-| `OpenSKY_Native.vpk` | The program (**new: the native build**, app OSKY00003). Recommended |
-| `opensky.vpk` | The older-style build (OSKY00001, through vitaGL; needs `libshacccg.suprx`) |
+| `OpenSKY_Native.vpk` | The program (**new: the native build**, app OSKY00003; no `libshacccg.suprx` needed) |
 | `opensky-data-windows.exe` | The installer for Windows |
 | `OpenSKY-mac.zip` | The installer for a Mac (Apple Silicon): `Install OpenSKY.command` + its program |
 
