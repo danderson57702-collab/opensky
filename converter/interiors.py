@@ -115,6 +115,24 @@ CONTAINER_AIM_M, CONTAINER_AIM_MIN_M, CONTAINER_AIM_MAX_M = 0.55, 0.18, 1.1  # (
 OWNED, LOCK_LEVELS = 1, (0, 1, 25, 50, 75, 100, 255)
 NO_MODEL = 0xFFFF  # (a loose item with no model of its own: a plant harvested where it stands, baked with the rest)
 HARVEST = 2  # a loose thing's flag: taking it harvests its container (a coin purse's gold)
+# A plant's aim radius in its flags' upper six bits, in 2 cm steps (0: the engine's default, as before)
+PLANT_AIM_MIN_M, PLANT_AIM_MAX_M, PLANT_AIM_STEP_M = 0.3, 1.2, 0.02
+
+
+def plant_aim_bits(radius):
+    return min(63, max(1, int(round(radius / PLANT_AIM_STEP_M)))) << 2
+
+
+def plant_aim_from_bounds(bounds, m, t):
+    """(centre, radius) of a plant's model bounds (Skyrim units, model space) placed by m, t (engine space)."""
+    if bounds is None:
+        return t + np.array([0.0, 0.25, 0.0]), 0.45
+    lo, hi = bounds
+    corners = np.array([[x, y, z] for x in (lo[0], hi[0]) for y in (lo[1], hi[1]) for z in (lo[2], hi[2])])
+    world = np.array([m @ to_engine(*c) + t for c in corners])
+    extent = world.max(0) - world.min(0)
+    radius = float(np.clip(0.5 * extent.max() * 0.85, PLANT_AIM_MIN_M, PLANT_AIM_MAX_M))
+    return (world.min(0) + world.max(0)) * 0.5, radius
 SKDR_VERSION = 2
 DOOR_MID_M, DOOR_AIM_M, DOOR_AIM_MAX_M = 1.1, 0.9, 3.0  # (a door without a model: its middle, reach)
 UNITS_PER_METER = 70.0
@@ -377,6 +395,18 @@ class Exporter:
         extent = world.max(0) - world.min(0)
         radius = float(np.clip(0.5 * extent.max() * 0.85, CONTAINER_AIM_MIN_M, CONTAINER_AIM_MAX_M))
         return (world.min(0) + world.max(0)) * 0.5, radius
+
+    def plant_aim(self, path, m, t):
+        """(centre, radius) of a plant as placed: its model's bounds - a cluster of mushrooms spreads 2.7 m round its
+        origin, Bleeding Crown climbs a trunk; 0.45 m round the origin missed most of their caps (the user's, Dec 19)."""
+        if path not in self._door_bounds:
+            try:
+                shapes = NIF(find(self.models.mesh_archives, "meshes\\" + path)).shapes()
+                pts = np.concatenate([sh.positions for sh in shapes]) if shapes else None
+                self._door_bounds[path] = (pts.min(0), pts.max(0)) if pts is not None and len(pts) else None
+            except (KeyError, ValueError, IndexError, struct.error):
+                self._door_bounds[path] = None
+        return plant_aim_from_bounds(self._door_bounds[path], m, t)
 
     def _door_aim(self, ref, pos):
         """(centre, radius) of a load door's model as placed: where the crosshair has to
@@ -769,6 +799,9 @@ class Exporter:
         if not modl or len(modl) < 5:
             return None
         path = modl.rstrip(b"\0").decode("cp1252", "replace").lower().replace("/", "\\")
+        if resource is None and ("marker" in path.rsplit("\\", 1)[-1] or "chairinvisible" in path):
+            return None  # (an NPC's invisible idle spot - a pickaxe's by an ore vein, sitting cross-legged or on a ledge,
+            # lying wounded, leaning on a counter, an invisible chair: a tester found "Sit" on ore veins and bare floor)
         if path not in self._markers:
             try:
                 from npcs import furniture_markers
@@ -795,6 +828,10 @@ class Exporter:
         m, t = ref_transform(ref.sub("DATA"), struct.unpack("<f", xscl)[0] if xscl else 1.0)
         rz = struct.unpack_from("<6f", ref.sub("DATA"))[5]
         sleep = any(mk[4] == FURN_SLEEP for mk in marks)
+        if sleep and "ambush" in (base.editor_id() or "").lower():
+            return None  # (a creature's ambush spot - FrostSpiderAmbush01 up Bleak Falls Temple's shaft, a wisp's, a
+            # spriggan's: lying "markers" like a bed's. Offered as a bed, you lay in the air and fell when you got up. All 13
+            # of Skyrim's are named so; their marker flags don't tell them from beds)
         kind = (FURN_KIND_BEDROLL if "bedroll" in path else FURN_KIND_BED) if sleep else \
             (FURN_KIND_STOOL if "stool" in path else FURN_KIND_SEAT)
         kind = FURN_KIND_ALCHEMY if alchemy else FURN_KIND_CRAFT if station else FURN_KIND_RESOURCE if resource else kind
@@ -871,7 +908,9 @@ class Exporter:
             return None
         from extract_objects import ref_transform
         gid_base = self.lo.global_id(ref.plugin, _u32(ref.sub("NAME")))
-        base = self.lo.record(gid_base, types=("CONT", "FLOR") + ITEM_TYPES)
+        base = self.lo.record(gid_base, types=("CONT", "FLOR", "TREE") + ITEM_TYPES)
+        if base is not None and base.type == "TREE" and not (base.sub("PFIG") and _u32(base.sub("PFIG"))):
+            return None  # (a tree: scenery - those with an ingredient, below, are picked as plants are)
         modl = base.sub("MOD2") if base is not None and base.type == "ARMO" else base.sub("MODL") if base is not None else None
         if not modl or len(modl) < 5:  # (armour's MODL fields are its body parts; its ground model is MOD2)
             return None
@@ -903,7 +942,8 @@ class Exporter:
             self.stats["containers"] += 1
             self.stats["containers that open (animated)"] += bool(parts)
             return entry, out, None
-        if base.type == "FLOR":
+        if base.type in ("FLOR", "TREE"):  # (TREE: Skyrim's roadside plants - lavender, mountain flowers, snowberries,
+            # nightshade, cabbages: 77 trees carry an ingredient; only the caves' FLORs were picked - a tester's report)
             # Coin purses (Skyrim's flora: taking one gives its leveled gold, and it's gone);
             # plants and mushrooms too - harvested where they stand, part of the scenery still
             # (baked, a loose item of no model of its own: thousands outdoors, drawn as one)
@@ -913,8 +953,8 @@ class Exporter:
                     return None
                 from collections import Counter
                 entry = self.entry_for_ref(self.lo, self.models, ref, Counter())
-                aim = t + np.array([0.0, 0.25, 0.0])
-                out = struct.pack("<IHHB3B9f3f", ref_gid, cidx, NO_MODEL, flags | HARVEST,
+                aim, radius = self.plant_aim(model_path, m, t)
+                out = struct.pack("<IHHB3B9f3f", ref_gid, cidx, NO_MODEL, flags | HARVEST | plant_aim_bits(radius),
                                   *self._light_at(light, aim), *m.reshape(-1), *aim)
                 self.stats["plants to harvest"] += 1
                 return entry, None, out
@@ -1122,6 +1162,16 @@ class Exporter:
                     line(other[0], other[1], 1, key, cell or other[2], 1)  # (owned as the home is)
                     self.stats["doors locked at night"] += 1
                 return
+            if xtel and place >= 0:
+                # (a building's way out - Belethor's, the Warmaiden's, every Whiterun shop's front and back doors: Skyrim
+                # locks them at night from the outside, to keep you out - you can always walk out. Here they were locked
+                # from the inside all day: a tester had to pick his way out of every shop, for a bounty. The lock goes
+                # on the outside twin, at night)
+                other = where.get(self.lo.global_id(ref.plugin, _u32(xtel)))
+                if other is not None and other[0] < 0:
+                    line(other[0], other[1], xloc[0] or 1, key, cell or other[2], 1)
+                    self.stats["ways out locked at night from outside"] += 1
+                    return
             line(place, ref, xloc[0] or 1, key, cell, 0)  # (0 on a door in place: a novice lock - Embershard's jail doors)
 
         for place, refs, cell in groups:

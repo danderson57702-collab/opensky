@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "actors.h"
+#include "collision.h"
 #include "creatures.h"
 #include "fileio.h"
 #include "gamelog.h"
@@ -272,13 +273,29 @@ void followers_say(int actor, int k, int *trade_handle) {
 }
 
 // A spot onto the floor there (the navmesh's, else the land's): not left in the air
-static void ground(float p[3]) {
+// The floor at p (near p's height): the navmesh's, else what's solid under it (a street on Solitude's arch, a bridge),
+// else the land if it's near; 0 if none - the land 90 m under Solitude's streets put Lydia on the sea floor beneath
+// Bryling's House, lifted by the sea and dropped again every frame (Dec 19)
+#define GROUND_ABOVE_M 1.5f
+#define GROUND_BELOW_M 6.0f
+static int ground(float p[3]) {
 	NavRef nr;
 	float h;
-	if (navmesh_locate_level(p[0], p[1], p[2], 6.0f, &nr, &h))
+	if (navmesh_locate_level(p[0], p[1], p[2], 6.0f, &nr, &h)) {
 		p[1] = h;
-	else if (terrain_height_at(p[0], p[2], &h) && h > -1e5f)
+		return 1;
+	}
+	const float from[3] = {p[0], p[1] + GROUND_ABOVE_M, p[2]}, to[3] = {p[0], p[1] - GROUND_BELOW_M, p[2]};
+	const float t = collision_ray_ground(from, to);
+	if (t < 1.0f) {
+		p[1] = from[1] + (to[1] - from[1]) * t;
+		return 1;
+	}
+	if (terrain_height_at(p[0], p[2], &h) && h > -1e5f && fabsf(h - p[1]) < GROUND_BELOW_M) {
 		p[1] = h;
+		return 1;
+	}
+	return 0;
 }
 
 void followers_update(float dt, const float feet[3], float yaw_deg, int place) {
@@ -316,7 +333,8 @@ void followers_update(float dt, const float feet[3], float yaw_deg, int place) {
 			return;
 		arrive_t = -1.0f;
 		float spot[3] = {beside[0], beside[1], beside[2]};
-		ground(spot);
+		if (!ground(spot)) // (nothing under the spot beside you - a ledge: where you stand)
+			spot[0] = feet[0], spot[1] = feet[1], spot[2] = feet[2];
 		actors_script_place(a, spot, yaw_deg * (float)M_PI / 180.0f);
 		actors_script_follow(a, 1);
 		return;
@@ -328,7 +346,8 @@ void followers_update(float dt, const float feet[3], float yaw_deg, int place) {
 		// (left far behind, or off in the air: caught up behind you, where you aren't looking)
 		const float br = yaw_deg * (float)M_PI / 180.0f;
 		float spot[3] = {feet[0] - sinf(br) * CATCH_UP_M, feet[1], feet[2] + cosf(br) * CATCH_UP_M};
-		ground(spot);
+		if (!ground(spot)) // (no floor there, behind you: off the arch's edge, say - beside you)
+			spot[0] = beside[0], spot[1] = feet[1], spot[2] = beside[2], ground(spot);
 		actors_script_place(a, spot, br);
 		actors_script_follow(a, 1);
 		return;
@@ -357,36 +376,51 @@ void followers_update(float dt, const float feet[3], float yaw_deg, int place) {
 		health = fminf(FOLLOWER_HEALTH, health + MEND_PER_S * dt);
 	if (swing_left > 0.0f && (swing_left -= dt) <= 0.0f)
 		actors_script_clip(a, "", 0); // (the blow struck: walking with you again)
-	// A fight about you: into it - to the nearest foe, striking it (Skyrim's follower), then back
-	// at your side (she stood by you, swinging only at what came to her)
+	// A fight about you: into it, as Skyrim's followers fight - to the nearest foe, stopping at sword's reach from its
+	// body (not walking into it: a dragon's flank, a bandit's chest), facing it and striking; kept out of the bodies of
+	// those about them as you are (creatures_friend_block); back at your side once it's done
 	static int engaged;
-	if (creatures_hostile_near(feet, FIGHT_NEAR_M)) {
-		const float eye[3] = {at[0], at[1] + 1.4f, at[2]}, ahead[3] = {0.0f, 0.0f, -1.0f};
-		float foe[3];
-		if (creatures_aim_assist(eye, ahead, -1.0f, ENGAGE_M, 0.0f, foe) &&
-		    hypotf(foe[0] - at[0], foe[2] - at[2]) > STRIKE_REACH_M) {
-			const float to[3] = {foe[0], at[1], foe[2]};
-			actors_script_walk(a, to, 1);
+	static float aim[3];
+	float push[2];
+	creatures_friend_block(0, push);
+	actors_script_nudge(a, push[0], push[1]);
+	float foe[3], touch = 0.0f;
+	const int near_foe = fight && creatures_nearest_body(at, ENGAGE_M, foe, &touch);
+	if (near_foe) {
+		const float dx = foe[0] - at[0], dz = foe[2] - at[2], gap = hypotf(dx, dz) - touch; // (to its body's edge)
+		const float stand = STRIKE_REACH_M * 0.55f; // (where they stand: well inside a blow's reach)
+		if (gap > stand + 0.6f) {
+			const float l = fmaxf(hypotf(dx, dz), 0.01f), back = touch + stand;
+			const float to[3] = {foe[0] - dx / l * back, at[1], foe[2] - dz / l * back};
+			if (!engaged || !actors_script_walking(a) || hypotf(to[0] - aim[0], to[2] - aim[2]) > 1.5f) {
+				if (!engaged)
+					game_log("followers: %s goes for a foe %.1f m off", actors_id(a), gap);
+				actors_script_walk(a, to, gap > 4.0f);
+				memcpy(aim, to, sizeof(aim));
+			}
 			engaged = 1;
+		} else if (swing_left <= 0.0f) { // (there: standing their ground, facing it)
+			if (engaged != 2 || actors_script_walking(a))
+				actors_script_stop(a);
+			actors_script_face(a, atan2f(-dx, -dz));
+			engaged = 2;
+		}
+		if (gap <= STRIKE_REACH_M && (strike_t -= dt) <= 0.0f) {
+			strike_t = STRIKE_S;
+			actors_script_stop(a);
+			actors_script_face(a, atan2f(-dx, -dz));
+			actors_script_clip(a, "w1h_power", 1);
+			swing_left = 1.1f;
+			creatures_blame_player(0);
+			const int struck = creatures_strike(at, STRIKE_REACH_M, STRIKE_DAMAGE);
+			creatures_blame_player(1);
+			if (struck > 0)
+				sfx_play_at("wpn_hit_blade", at, 30.0f);
+			game_log("followers: %s strikes from %.1f m off its body (%d struck)", actors_id(a), gap, struck);
 		}
 	} else if (engaged) {
 		actors_script_follow(a, 1);
 		engaged = 0;
-	}
-	if (creatures_hostile_near(feet, FIGHT_NEAR_M) && (strike_t -= dt) <= 0.0f) {
-		strike_t = STRIKE_S;
-		const float eye[3] = {at[0], at[1] + 1.4f, at[2]}, ahead[3] = {0.0f, 0.0f, -1.0f};
-		float foe[3];
-		if (creatures_aim_assist(eye, ahead, -1.0f, STRIKE_REACH_M + 0.5f, 0.0f, foe)) {
-			actors_script_face(a, atan2f(-(foe[0] - at[0]), -(foe[2] - at[2])));
-			actors_script_clip(a, "w1h_power", 1);
-			swing_left = 1.1f;
-			creatures_blame_player(0);
-			const int struck = creatures_area(at, STRIKE_REACH_M, STRIKE_DAMAGE);
-			creatures_blame_player(1);
-			if (struck > 0)
-				sfx_play_at("wpn_hit_blade", at, 30.0f);
-		}
 	}
 }
 

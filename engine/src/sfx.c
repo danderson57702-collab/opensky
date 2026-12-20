@@ -13,7 +13,11 @@
 #include "fileio.h"
 
 #define SKSF_VERSION 2
-#define OUT_FRAMES 256 // per sceAudioOutOutput (about 12 ms at 22050 Hz)
+#define OUT_FRAMES 512 // per sceAudioOutOutput (about 11 ms at 48 kHz)
+// Everything the game plays - effects, spoken lines and the music - mixed onto this one port, at 48 kHz: a screen
+// recorder (Vita-MP4-Recorder) only takes a game's sound when it has a single port, and 48 kHz stereo is its own
+// rate. The effects and lines (22050 Hz) and the music (32 kHz) are brought up to it as they're mixed
+#define MIX_RATE 48000
 #define MAX_EVENTS 512 // (the bank: about 270 - more than this were silently dropped)
 #define MAX_VARIANTS 8
 #define MAX_BLOCK 1024
@@ -36,6 +40,7 @@ typedef struct {
 	float gain_l, gain_r;
 	int16_t block[MAX_BLOCK]; // the decoded block being played
 	int block_index;          // which block is in `block` (-1: none)
+	uint32_t frac;            // (between pos and the next frame: 16.16, at the mix rate)
 } Voice;
 
 static uint8_t *bank;
@@ -47,53 +52,103 @@ static volatile float master = 1.0f;
 static float listener[3]; // x, z, yaw (radians)
 static unsigned rng = 12345;
 
-// Spoken lines (voice.c) mixed in here: the Vita has too few voice-type audio ports for a
-// port of their own (SCE_AUDIO_OUT_ERROR_PORT_FULL). A ring of stereo frames at this rate,
-// written by the voice thread, read by this one (one each: the indices are enough)
+// Spoken lines (voice.c) and the music (music.c) mixed in here, each a ring of stereo frames at its own rate,
+// written by its thread, read by this one (one each: the indices are enough). (Spoken lines had to be anyway: the
+// Vita has too few voice-type audio ports for one of their own - SCE_AUDIO_OUT_ERROR_PORT_FULL)
 #define STREAM_FRAMES 8192
-static int16_t stream[STREAM_FRAMES * 2];
-static volatile unsigned stream_write, stream_read; // (frames, ever increasing)
+typedef struct {
+	int16_t buf[STREAM_FRAMES * 2];
+	volatile unsigned write, read; // (frames, ever increasing)
+	volatile int rate;
+	unsigned cap;  // (frames it holds at most: the music's less, so its fades and dips under speech come quickly)
+	uint32_t frac; // (the mixer's: between read and the next frame, 16.16)
+} Stream;
+static Stream speech = {.cap = STREAM_FRAMES}, music = {.cap = 4096};
+static volatile int mixing; // (the mixer's running: without it, writes would wait for ever)
 
-int sfx_stream_write(const int16_t *stereo, int frames) {
+static int stream_write(Stream *st, const int16_t *stereo, int frames) {
 	int done = 0;
 	while (done < frames) {
-		const unsigned room = STREAM_FRAMES - (stream_write - stream_read);
-		if (!room) {
+		if (!mixing)
+			return frames; // (no sound out: dropped)
+		const unsigned room = st->cap - (st->write - st->read);
+		if (!room || room > st->cap) {
 			sceKernelDelayThread(2000); // (the mixer takes them as it plays)
 			continue;
 		}
 		const unsigned n = (unsigned)(frames - done) < room ? (unsigned)(frames - done) : room;
 		for (unsigned k = 0; k < n; k++) {
-			const unsigned at = (stream_write + k) % STREAM_FRAMES;
-			stream[at * 2] = stereo[(done + k) * 2], stream[at * 2 + 1] = stereo[(done + k) * 2 + 1];
+			const unsigned at = (st->write + k) % STREAM_FRAMES;
+			st->buf[at * 2] = stereo[(done + k) * 2], st->buf[at * 2 + 1] = stereo[(done + k) * 2 + 1];
 		}
 		__sync_synchronize();
-		stream_write += n;
+		st->write += n;
 		done += (int)n;
 	}
 	return done;
 }
 
-void sfx_stream_drain(void) {
-	while (stream_write != stream_read)
+static void stream_drain(Stream *st) {
+	while (mixing && st->write - st->read > 1)
 		sceKernelDelayThread(2000);
 }
 
+// A stream's frames mixed into mix (up to OUT_FRAMES), brought from its rate up to the mix's (straight lines
+// between its frames); the last frame kept back till the next is there to lean towards
+static void mix_stream(Stream *st, int32_t *mix) {
+	const uint32_t step = (uint32_t)(((uint64_t)st->rate << 16) / MIX_RATE);
+	unsigned avail = st->write - st->read;
+	__sync_synchronize();
+	for (int f = 0; f < OUT_FRAMES && avail >= 2; f++) {
+		const unsigned a = st->read % STREAM_FRAMES, b = (st->read + 1) % STREAM_FRAMES;
+		const int t = (int)(st->frac >> 1); // (15 bits: the products stay in range)
+		mix[f * 2] += st->buf[a * 2] + ((st->buf[b * 2] - st->buf[a * 2]) * t >> 15);
+		mix[f * 2 + 1] += st->buf[a * 2 + 1] + ((st->buf[b * 2 + 1] - st->buf[a * 2 + 1]) * t >> 15);
+		st->frac += step;
+		while (st->frac >= 0x10000) {
+			st->frac -= 0x10000;
+			st->read++;
+			avail--;
+		}
+	}
+	if (avail < 2)
+		st->frac = 0;
+}
+
+int sfx_stream_write(const int16_t *stereo, int frames) {
+	return stream_write(&speech, stereo, frames);
+}
+
+void sfx_stream_drain(void) {
+	stream_drain(&speech);
+}
+
 void sfx_stream_clear(void) {
-	stream_read = stream_write;
+	speech.read = speech.write;
+}
+
+int sfx_music_write(const int16_t *stereo, int frames, int frames_rate) {
+	music.rate = frames_rate;
+	return stream_write(&music, stereo, frames);
+}
+
+void sfx_music_drain(void) {
+	stream_drain(&music);
 }
 
 static int sfx_thread(SceSize args, void *argp) {
 	(void)args, (void)argp;
-	int port = sceAudioOutOpenPort(SCE_AUDIO_OUT_PORT_TYPE_VOICE, OUT_FRAMES, rate, SCE_AUDIO_OUT_MODE_STEREO);
+	int port = sceAudioOutOpenPort(SCE_AUDIO_OUT_PORT_TYPE_VOICE, OUT_FRAMES, MIX_RATE, SCE_AUDIO_OUT_MODE_STEREO);
 	if (port < 0) {
 		sceClibPrintf("sfx: sceAudioOutOpenPort failed 0x%08X\n", port);
 		return 0;
 	}
 	int vol[2] = {SCE_AUDIO_VOLUME_0DB, SCE_AUDIO_VOLUME_0DB};
 	sceAudioOutSetVolume(port, SCE_AUDIO_VOLUME_FLAG_L_CH | SCE_AUDIO_VOLUME_FLAG_R_CH, vol);
+	mixing = 1;
 	static int16_t out[2][OUT_FRAMES * 2];
 	int which = 0;
+	const uint32_t step = (uint32_t)(((uint64_t)rate << 16) / MIX_RATE); // (the effects' frames per mixed one)
 	for (;;) {
 		static int32_t mix[OUT_FRAMES * 2];
 		memset(mix, 0, sizeof(mix));
@@ -118,23 +173,18 @@ static int sfx_thread(SceSize args, void *argp) {
 					adpcm_decode_block(v->v->blocks + (size_t)b * block_bytes, block_frames, v->block, 1);
 					v->block_index = b;
 				}
-				const int s = v->block[v->pos % block_frames];
+				const int k = v->pos % block_frames, s0 = v->block[k];
+				const int s1 = k + 1 < block_frames && v->pos + 1 < v->v->frames ? v->block[k + 1] : s0; // (a block's last: held)
+				const int s = s0 + ((s1 - s0) * (int)(v->frac >> 1) >> 15);
 				mix[f * 2] += s * gl >> 8, mix[f * 2 + 1] += s * gr >> 8;
-				v->pos++;
+				v->frac += step;
+				v->pos += (int)(v->frac >> 16);
+				v->frac &= 0xFFFF;
 			}
 		}
 		sceKernelUnlockLwMutex(&lock, 1);
-		{ // (a spoken line's frames, if any are waiting)
-			unsigned avail = stream_write - stream_read;
-			__sync_synchronize();
-			if (avail > OUT_FRAMES)
-				avail = OUT_FRAMES;
-			for (unsigned f = 0; f < avail; f++) {
-				const unsigned at = (stream_read + f) % STREAM_FRAMES;
-				mix[f * 2] += stream[at * 2], mix[f * 2 + 1] += stream[at * 2 + 1];
-			}
-			stream_read += avail;
-		}
+		mix_stream(&speech, mix); // (a spoken line's frames, if any are waiting)
+		mix_stream(&music, mix);
 		int16_t *dst = out[which];
 		for (int k = 0; k < OUT_FRAMES * 2; k++)
 			dst[k] = (int16_t)(mix[k] > 32767 ? 32767 : mix[k] < -32768 ? -32768 : mix[k]);
@@ -153,7 +203,7 @@ void sfx_init(const char *pack_dir) {
 		sceClibPrintf("sfx: no sound bank %s\n", path);
 		free(bank);
 		bank = NULL;
-		return;
+		goto mixer; // (the music and spoken lines still go out through it)
 	}
 	const int count = *(uint16_t *)(bank + 6);
 	memcpy(&rate, bank + 8, 4);
@@ -161,7 +211,7 @@ void sfx_init(const char *pack_dir) {
 	if (block_frames <= 0 || block_frames > MAX_BLOCK || block_frames % 2) {
 		free(bank);
 		bank = NULL;
-		return;
+		goto mixer;
 	}
 	const int block_bytes = 4 + block_frames / 2;
 	const uint8_t *p = bank + 16, *end = bank + size;
@@ -190,6 +240,10 @@ void sfx_init(const char *pack_dir) {
 		if (ev->variant_count)
 			event_count++;
 	}
+mixer:
+	speech.rate = rate; // (spoken lines are converted to the bank's rate, 22050 Hz)
+	if (!music.rate)
+		music.rate = 32000;
 	sceKernelCreateLwMutex(&lock, "sfx", 0, 0, NULL);
 	SceUID t = sceKernelCreateThread("sfx", sfx_thread, 0x10000100, 0x8000, 0, SCE_KERNEL_CPU_MASK_USER_2, NULL);
 	if (t >= 0)
@@ -233,7 +287,7 @@ static int start(const char *name, float volume, float pan, int loop) {
 		Voice *v = &voices[slot];
 		const float p = pan < -1.0f ? -1.0f : pan > 1.0f ? 1.0f : pan;
 		v->v = &ev->variants[k];
-		v->pos = 0, v->loop = loop, v->block_index = -1; // (a looped sound played once ends: only sfx_loop's go round, and are stopped by their caller)
+		v->pos = 0, v->frac = 0, v->loop = loop, v->block_index = -1; // (a looped sound played once ends: only sfx_loop's go round, and are stopped by their caller)
 		v->gain_l = volume * (p > 0.0f ? 1.0f - p : 1.0f);
 		v->gain_r = volume * (p < 0.0f ? 1.0f + p : 1.0f);
 	}

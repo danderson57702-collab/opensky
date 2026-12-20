@@ -2,6 +2,7 @@
 #define SPELLFX_H
 
 #include "magic.h"
+#include "objects.h"
 
 // What spells look like, with Skyrim's effect textures: the readied spell in the hands
 // (a flame, a golden glow, a cool light), Flames' stream of fireballs flowing from the
@@ -22,6 +23,10 @@ void spellfx_draw_hands(float yaw_deg, float pitch_deg);
 
 enum { ELEMENT_FIRE, ELEMENT_FROST, ELEMENT_SHOCK, ELEMENT_POISON, ELEMENT_FORCE };
 // An explosion of an element here (a fireball's, a rune's), about radius across
+// A foe's stream this frame (element: Sparks' lightning, Flames, Frostbite), from its palm to where it stops: drawn as yours
+void spellfx_stream(int element, const float from[3], const float to[3], int hit);
+// The enchanted blades drawn this frame (actors_player_blades; NULL: none): their shaders' particles along them
+void spellfx_blades(const float at[2][2][3], const unsigned glow[2], const int element[2], int first_person);
 void spellfx_burst(const float pos[3], int element, float radius);
 // At most this many particles at once (the performance setting; up to 400)
 void spellfx_set_particle_cap(int n);
@@ -45,5 +50,9 @@ void spellfx_wave(const float from[3], const float dir[3], float range, float sp
 // A shout's look: an aura about the shouter (from mouth), a ring over the ground, rings of its
 // element travelling out along dir to range; strength 0..1 (its words)
 void spellfx_shout(const float mouth[3], const float dir[3], float range, int element, float strength);
+
+// The Magic menu's showcase: the chosen spell's light, large, at `at` (SHOW_*); fills list, returns how many sprites
+enum { SHOW_NONE, SHOW_FIRE, SHOW_FROST, SHOW_SHOCK, SHOW_HEAL, SHOW_ILLUSION, SHOW_CONJURE, SHOW_ALTER, SHOW_SHOUT, SHOW_POWER };
+int spellfx_showcase(ObjectsSprite *list, int cap, const float at[3], int look, float t);
 
 #endif

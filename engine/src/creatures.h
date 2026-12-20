@@ -50,6 +50,8 @@ int creatures_hit(const float eye[3], const float dir[3], float reach, float con
 float creatures_ray(const float eye[3], const float dir[3], float reach, float radius, float damage);
 // Damage to every creature within radius of pos (a rune's burst, an explosion)
 int creatures_area(const float pos[3], float radius, float damage);
+// A blow from pos: each foe whose body (its edge: a dragon's flank, not its middle) is within reach. Those struck
+int creatures_strike(const float pos[3], float reach, float damage);
 // A storm's hold on those within radius of pos (Skyrim's hazard - Blizzard's - touching them):
 // damage a second for seconds, slowed for slow_seconds; how many
 int creatures_area_dot(const float pos[3], float radius, float dps, float seconds, float slow_seconds);
@@ -136,6 +138,13 @@ int creatures_hurt_where(int (*inside)(const float pos[3], void *ctx), void *ctx
 enum { CSPELL_FEAR, CSPELL_CALM, CSPELL_PARALYZE, CSPELL_TURN, CSPELL_FRENZY, CSPELL_SOULTRAP };
 int creatures_spell_ray(const float eye[3], const float dir[3], float reach, int effect, float max_level, float seconds,
                         float area, float hit[3]);
+// The art the next of these spells (and Heal Other) leave on those they take: the spell's hit art (magicfx,
+// played on the body while it lasts: bodyart.c); -1 none
+void creatures_set_spell_art(int effect);
+void creatures_player_casting(int aiming); // (you're readying or casting an aimed spell: a mage's ward goes up)
+// Where art on a live one's body hangs, and its heading (radians); 0 if it's gone, dead or another kind now
+int creatures_body_at(int i, int kind, float out[3], float *heading);
+int creatures_kind_of(int i); // (-1: none there)
 // The same (CSPELL_*) on all within radius of pos: a spell all about you (Harmony, Mass Paralysis)
 int creatures_spell_about(const float pos[3], float radius, int effect, float max_level, float seconds);
 
@@ -165,6 +174,11 @@ int creatures_stagger_struck(void);
 // People on your side (a follower, a quest's allies; slot 0..7): enemies go for them as for you;
 // the harm done them since asked (their health is the caller's)
 void creatures_set_friend(int slot, const float pos[3], int on);
+// How far a friend was pushed out of the bodies about them this turn (x, z; then cleared) - moved by it as you are
+void creatures_friend_block(int slot, float out[2]);
+// The nearest foe to `at` within range (by its body's edge - a dragon's spine, not its wings): the nearest point of
+// its body (out) and the reach at which it's touched there (touch). 0: none
+int creatures_nearest_body(const float at[3], float range, float out[3], float *touch);
 float creatures_take_friend_damage(int slot);
 void creatures_set_blow_power(int power);
 // A person your last blow killed (its live index; -1 none) - unseen: struck as a sneak attack - and
@@ -266,5 +280,7 @@ int creatures_hostile(int i);
 int creatures_body_side(uint32_t container_ref);
 // (a quest's Thalmor who challenges you rather than joining the alarm: the Solar's guard)
 void creatures_set_challenger(uint32_t ref);
+
+void creatures_calm_arrests(void); // (a save loaded: guards stopping you back to their posts)
 
 #endif

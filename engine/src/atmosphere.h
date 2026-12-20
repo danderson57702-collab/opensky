@@ -76,11 +76,17 @@ typedef struct {
 void atmosphere_init(float edge_end_m);
 // The streamed world's edge moved (the performance setting's view distance)
 void atmosphere_set_edge(float edge_end_m);
+void atmosphere_set_edge_range(float start_m, float end_m); // (the haze even from start to end)
 void atmosphere_set_camera(float x, float y, float z);
 // Finds the atmosphere uniforms of a program using ATMO_CG.
 void atmosphere_locate(GLuint prog, AtmoUniforms *u);
 // Uploads the current atmosphere to the bound program.
 void atmosphere_apply(const AtmoUniforms *u);
+// The same, as numbers: the native programs' (gxmnative.c)
+typedef struct {
+	float cam[3], fog[4], edge[2], haze[3], sun_dir[3], sun_glow[4], light_tint[3], torch[4], torch_color[3];
+} AtmoValues;
+void atmosphere_values(AtmoValues *v);
 // Full-screen sky for the camera (draw first; leaves depth testing/writing as it was).
 void atmosphere_set_view_roll(float deg); // (the view rolled, degrees: the sky drawn to match)
 void atmosphere_draw_sky(float yaw_deg, float pitch_deg, float fov_y_deg, float aspect);
@@ -105,5 +111,7 @@ void atmosphere_set_torch(const float pos[3], float reach_m, const float rgb[3])
 void atmosphere_haze(float out[3]);
 // The weather's haze outdoors: its density x this (fog, rain, snow: thicker)
 void atmosphere_set_weather_fog(float density_mult);
+
+void atmosphere_export_sky_program(void); // (the sky's program, for tools/gxmtest: gxmnative.c's export)
 
 #endif

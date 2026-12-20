@@ -1,6 +1,7 @@
 // OpenSKY: streams converted Tamriel terrain and placed objects around the
 // player under a hazy gradient sky. All data comes from the converted pack in
 // ux0:data/opensky/.
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -29,16 +30,22 @@
 #include "name.h"
 #include "menu.h"
 #include "livearea.h"
+#include "carriage.h"
 #include "talk.h"
 #include "ui.h"
 #include "voice.h"
 #include "post.h"
+#include "mainthread.h"
+#include "gxmnative.h"
+#include "shader.h"
+#include "skygl_clear.h"
 #include "sktex.h"
 #include "terrain.h"
 #include "water.h"
 #include <string.h>
 #include <strings.h>
 #include "fish.h"
+#include "grass.h"
 #include "magic.h"
 #include "people.h"
 #include "wordfx.h"
@@ -47,6 +54,8 @@
 #include "traps.h"
 #include "worldmap.h"
 #include "spellfx.h"
+#include "fxmodel.h"
+#include "bodyart.h"
 #include "doors.h"
 #include "dtree.h"
 #include "items.h"
@@ -55,6 +64,7 @@
 #include "lockpick.h"
 #include "equip.h"
 #include "preview.h"
+#include "loadscreen.h"
 #include "activators.h"
 #include "furniture.h"
 #include "sfx.h"
@@ -93,8 +103,11 @@
 #include "gametext.h"
 
 // Newlib heap: model meshes, collision grids and batch building need more than the
-// 128 MB default. vitaGL takes most of the remaining RAM at init.
-int _newlib_heap_size_user = 192 * 1024 * 1024;
+// 128 MB default. vitaGL takes the remaining RAM at init (less 8 MB) as its main-memory pool: at 192 MB that pool was
+// 6 MB, so the data the CPU writes for the GPU every frame fell through to CDRAM (vitaGL's order: main, phycont, dialog,
+// then CDRAM) and the GPU's own overflow into this heap. The lowest free heap any log showed was 76 MB (Dec 15, 64 MB
+// parameter buffer); 160 gives vitaGL's pool ~38 MB.
+int _newlib_heap_size_user = 160 * 1024 * 1024;
 
 
 #define SCREEN_W 960
@@ -256,18 +269,30 @@ static const Profile PROFILES[PERF_LEVELS] = {
 	{3, 2, 128, 120.0f, 5, 40.0f, 6, 2, 90, 0.22f, 34.0f}, // Ultra Low (half of Low's, 120 m; small textures)
 	{5, 3, 512, 0.0f, 10, 70.0f, 3, 3, 180, 0.45f, 42.0f}, // Low
 	{6, 4, 1024, 0.0f, 14, 90.0f, 2, 4, 280, 0.7f, 50.0f}, // Medium
-	{7, 4, 0, 0.0f, 20, 110.0f, 1, 5, 400, 1.0f, 54.0f},   // High (the land a ring less, 54 m for small things: the
+	{7, 4, 1024, 0.0f, 20, 110.0f, 1, 5, 400, 1.0f, 54.0f}, // High (textures to 1024: uncapped they filled video memory, and
+	// vitaGL's per-frame copies - arrows, what moves - came out as long black streaks, beta-4) (the land a ring less, 54 m for small things: the
 	// Vita's GPU ran just past 33 ms a frame at 30 - the user's micro-stutters, Nov 8; the fog hides the land's edge)
 };
 #define HEAP_TIGHT_KB (24 * 1024) // memory short below these (KB free) ...
-#define VRAM_TIGHT_KB (12 * 1024)
+#ifdef OPENSKY_NATIVE
+#define VRAM_TIGHT_KB (8 * 1024) // (the native build's per-frame copies have their own ring, set aside at start: room for loading)
+#else
+#define VRAM_TIGHT_KB (16 * 1024) // (headroom kept for vitaGL's per-frame copies: arrows streaked when it ran out)
+#endif
+#define PLACE_TEX_HOLD_S 6.0f // (a place left: no textures raised this long)
+#define TEX_RAISE_MARGIN_KB (6 * 1024) // (textures raised near you only while this much more than that stays free)
 #define HEAP_EASY_KB (40 * 1024)  // ... and fine again above these
-#define VRAM_EASY_KB (24 * 1024)
+#ifdef OPENSKY_NATIVE
+#define VRAM_EASY_KB (16 * 1024)
+#else
+#define VRAM_EASY_KB (28 * 1024)
+#endif
 
 // In a walled city (its walls hide what's beyond anyway: little past them drawn), by Fidelity:
 // the fog's end, and the full detail's reach (props, people; houses beyond it plainer)
 static const float CITY_FOG_M[PERF_LEVELS] = {50.0f, 60.0f, 70.0f, 90.0f};
-static const float CITY_NEAR_M[PERF_LEVELS] = {20.0f, 25.0f, 30.0f, 38.0f};
+static const float CITY_NEAR_M[PERF_LEVELS] = {20.0f, 25.0f, 40.0f, 46.0f}; // (High in a city is level 2: barrels and crates
+// popped in at 30 m - the user's Dec 19 Riften; 40 m, its fog's 70)
 // Inside, by Fidelity: how far is drawn (a great hall's far end in its fog: Dragonsreach in
 // full was a quarter of a million triangles a frame)
 static const float INTERIOR_REACH_M[PERF_LEVELS] = {32.0f, 40.0f, 50.0f, 60.0f};
@@ -278,18 +303,120 @@ static const float INTERIOR_REACH_M[PERF_LEVELS] = {32.0f, 40.0f, 50.0f, 60.0f};
 #define GOVERN_FAST_S (1.0f / 27.0f)  // ...and room to spare under this
 #define GOVERN_WAIT_S 2.0f            // (judged over this long)
 #define GOVERN_STEPS 4
+#define GRASS_SHARE 0.5f // (the grass drawn out to this share of the small things' reach)
+#define FAR_SKY_LEVEL PERF_HIGH // (Detail & Draw Distance on High: the far skyline)
+#define FAR_SKY_M 6000.0f     // (the far skyline drawn out to here, its haze full there)
+#define FAR_SKY_HAZE 0.6f      // (the far skyline's haze where the world's fog ends)
+#define FAR_SKY_NEAR_M 40.0f   // (... and from here: its own depth, not the world's)
+#define JAIL_LAND_S 4.0f // (out of jail: this long to find the floor under you)
+#define JAIL_FLOOR_M 12.0f // (out of jail: the floor looked for this far round - under a marker that stands over it)
+#define SEAT_FLOOR_M 2.5f // (getting up: the walkable floor looked for this far round)
 #define INSIDE_CREATURES 12 // (a dungeon's creatures about at once, whatever the governor's step)
-#define TRI_BUDGET 160000u        // more of the world's triangles than this a frame - the Vita's GPU at its limit (the Blue
+#ifdef OPENSKY_NATIVE // (the native build: the test program drew Riften's full set, ~300k, in 10-23 ms on the Vita - 160k held
+#define TRI_BUDGET 280000u //  the governor at its plainest in Riften within 6 s, barrels popping in at 16 m, Dec 19)
+#else
+#define TRI_BUDGET 160000u
+#endif
+// (the budget:) more of the world's triangles than this a frame - the Vita's GPU at its limit (the Blue
 #define GOVERN_QUICK_S 0.3f       //  Palace sent 328 thousand: 11 fps) - and slow: a step in at once, not after 2 s each
 static int govern_step; // 0: as the setting has it; each a step nearer
+static float jail_land_s; // (out of jail, these seconds: set down on the floor under the release marker)
+static int test_no_govern; // (a test run's "governor off": the setting's reach whatever the Mac's frames - Vita3K's are slow)
 static int governor_live; // (last frame was play: not a load, a menu, the title)
 static const float GOVERN_SCALE[GOVERN_STEPS + 1] = {1.0f, 0.85f, 0.72f, 0.62f, 0.54f};
+// Held to 30 (the frame rate setting): the time a frame's own work took before the wait for its 1/30 s - room under
+// it and the reach goes out a step at a time (small things and people farther, the land's last ring, a city's fog),
+// back in at once when a frame runs close (the user: "as much draw distance as we can at a locked 30")
+#define REACH_STEPS 3
+#define REACH_ROOM_S 0.024f  // (the frames' work under this, a while: a step out)
+#define REACH_CLOSE_S 0.029f // (over this: a step in)
+#define REACH_WAIT_S 4.0f
+static const float REACH_SCALE[REACH_STEPS + 1] = {1.0f, 1.15f, 1.3f, 1.45f};
+static int reach_step;
+static float lock_busy_s; // (the last frame's work at 30, before its wait)
 
 #define RIDE_CLUTTER_M 22.0f // (on the cart: small things dissolve out by here - the reach kept for people; the user's OK, Nov 7)
+// The sun's glare, when it's up, out of the clouds and nothing (land, a building, a mountain) is in the way - a ray toward
+// it every 4th frame, the glare easing in and out: 40 m out along the sun's direction (short of the fog), added over
+// what's behind; the beams nearer (SUN_BEAMS_AT_M: less of them behind the land in front)
+#define SUN_RAYS_AT_M 40.0f
+#define SUN_BEAMS_AT_M 15.0f
+#define SUN_RAYS_TEST_M 600.0f
+#define SUN_BEAMS 7 // (Full's beams; Soft's 4)
+#define SUN_RAYS_MAX (2 + SUN_BEAMS)
+// The sun (the user's Dec 19: "a giant rectangle around the sun" - the spell starburst; "make the rays beam down more into
+// the view"): Skyrim's own sunglare at the sun, a faint wide bloom about it, and long soft beams fanning out from it -
+// most of them down, toward you - slowly breathing. Graphics' Sun rays: Off, Soft (the glare and 4 faint beams), Full
+static int sun_rays(ObjectsSprite *out, float x, float y, float z, float yaw_deg, float pitch_deg) {
+	static float seen, want;
+	static unsigned tick;
+	const SkyState *sky = lighting_sky();
+	const float *d = sky->sun_dir;
+	const int mode = menu_settings()->gfx_sun_rays;
+	if (sky->sun_disc <= 0.02f || d[1] < -0.03f || !mode) {
+		seen = want = 0.0f;
+		return 0;
+	}
+	if ((tick++ & 3) == 0) {
+		const float a[3] = {x, y, z}, b[3] = {x + d[0] * SUN_RAYS_TEST_M, y + d[1] * SUN_RAYS_TEST_M, z + d[2] * SUN_RAYS_TEST_M};
+		want = collision_ray(a, b) >= 0.999f ? 1.0f : 0.0f; // (buildings, rocks)
+		for (float t = 2.0f; want > 0.0f && t < SUN_RAYS_TEST_M; t += t < 80.0f ? 2.0f : 8.0f) { // (the land: coarse)
+			float g;
+			if (terrain_height_at(x + d[0] * t, z + d[2] * t, &g) && y + d[1] * t < g)
+				want = 0.0f;
+		}
+	}
+	seen += (want - seen) * fminf(1.0f, real_frame_s * 5.0f);
+	float k = seen * sky->sun_disc * fminf(1.0f, (d[1] + 0.03f) * 6.0f);
+	if (k < 0.02f)
+		return 0;
+	// (how near the view looks toward it: the beams strongest looking at the sun, gone looking away)
+	const float yr = yaw_deg * (float)M_PI / 180.0f, pr = pitch_deg * (float)M_PI / 180.0f;
+	const float f[3] = {sinf(yr) * cosf(pr), sinf(pr), -cosf(yr) * cosf(pr)};
+	const float facing = fmaxf(0.0f, f[0] * d[0] + f[1] * d[1] + f[2] * d[2]);
+	const float low = 1.0f - fminf(1.0f, fmaxf(0.0f, d[1]) * 2.5f); // (low in the sky: warmer, the beams longer)
+	const uint8_t cr = 255, cg = (uint8_t)(238 - 34 * low), cb = (uint8_t)(214 - 70 * low);
+	const float at[3] = {x + d[0] * SUN_RAYS_AT_M, y + d[1] * SUN_RAYS_AT_M, z + d[2] * SUN_RAYS_AT_M};
+	const float soft = mode == 1 ? 0.55f : 1.0f;
+	int n = 0;
+	memset(out, 0, SUN_RAYS_MAX * sizeof(*out));
+	ObjectsSprite *g = &out[n++]; // Skyrim's glare
+	memcpy(g->pos, at, 12), g->kind = SPRITE_GLARE, g->size = 26.0f;
+	g->rgba[0] = cr, g->rgba[1] = cg, g->rgba[2] = cb, g->rgba[3] = (uint8_t)fminf(255.0f, 330.0f * k * soft);
+	ObjectsSprite *w = &out[n++]; // a faint wide bloom
+	memcpy(w->pos, at, 12), w->kind = SPRITE_WHITE, w->size = 40.0f;
+	w->rgba[0] = cr, w->rgba[1] = cg, w->rgba[2] = cb, w->rgba[3] = (uint8_t)fminf(255.0f, 70.0f * k * soft);
+	// The beams: long soft streaks out from the sun across the view (the view's right and up at the sun), each at its own
+	// angle - most fanned downward - and each breathing in and out on its own
+	const float fade = k * facing * facing;
+	const int beams = mode == 1 ? 4 : SUN_BEAMS;
+	static const float ANGLE[SUN_BEAMS] = {3.14f, 2.62f, 3.66f, 2.18f, 4.10f, 1.30f, 4.98f}; // (0 up; pi straight down)
+	static const float LEN[SUN_BEAMS] = {1.0f, 0.85f, 0.8f, 0.65f, 0.6f, 0.45f, 0.45f};
+	const float right[3] = {cosf(yr), 0.0f, sinf(yr)}, up[3] = {-sinf(yr) * sinf(pr), cosf(pr), cosf(yr) * sinf(pr)};
+	for (int i = 0; i < beams && fade > 0.02f; i++) {
+		const float a = ANGLE[i] + 0.06f * sinf(clock_s * 0.13f + i * 1.7f);
+		const float breathe = 0.6f + 0.4f * sinf(clock_s * (0.21f + 0.05f * i) + i * 2.3f);
+		const float sc = SUN_BEAMS_AT_M / SUN_RAYS_AT_M;
+		const float len = (26.0f + 18.0f * low) * LEN[i] * sc, width = (2.6f + 0.6f * (i & 1)) * sc;
+		const float dir[2] = {-sinf(a), cosf(a)}; // (the streak's axis on the view: see objects_draw_sprites)
+		ObjectsSprite *b = &out[n++];
+		for (int c = 0; c < 3; c++)
+			b->pos[c] = x * (c == 0) + y * (c == 1) + z * (c == 2) + d[c] * SUN_BEAMS_AT_M +
+			            (right[c] * dir[0] + up[c] * dir[1]) * len * 0.5f;
+		b->kind = SPRITE_WHITE, b->size = width, b->stretch = len / width, b->angle = a;
+		b->rgba[0] = cr, b->rgba[1] = cg, b->rgba[2] = cb;
+		b->rgba[3] = (uint8_t)fminf(255.0f, 110.0f * fade * breathe * soft);
+	}
+	return n;
+}
+
 static void apply_profile(int level, int city, int inside) {
 	static int applied = -1;
 	const int opening = intro_active() && city, ride = intro_on_cart();
-	const int key = level * 4 + city + inside * 2 + govern_step * 100 + opening * 1000 + ride * 2000;
+	const Settings *gs = menu_settings(); // (Graphics' toggles: the reaches, the grass)
+	const int gkey = gs->gfx_grass + gs->gfx_grass_reach * 3 + gs->gfx_trees * 9 + gs->gfx_people * 27 + gs->gfx_objects * 81;
+	const int key = level * 4 + city + inside * 2 + govern_step * 100 + opening * 1000 + ride * 2000 + reach_step * 10000 +
+	                gkey * 100000;
 	if (key == applied)
 		return;
 	applied = key;
@@ -306,6 +433,14 @@ static void apply_profile(int level, int city, int inside) {
 		city_p.near_m *= g;
 		if (!inside) // (a dungeon's draugr and bandits are its rooms: the rest would wait unseen at their spots)
 			city_p.creatures = (int)(city_p.creatures * g + 0.5f) > 2 ? (int)(city_p.creatures * g + 0.5f) : 2;
+	}
+	if (reach_step && !govern_step && !opening && !inside) { // (the reach out, at 30 with room: see REACH_SCALE)
+		const float r = REACH_SCALE[reach_step];
+		city_p.near_m *= r;
+		if (city)
+			city_p.fog_m *= r;
+		else if (reach_step >= 2)
+			city_p.land_rings = city_p.land_rings + 1, city_p.fog_m = 0.0f; // (the land's last ring: its edge in the fog)
 	}
 	if (inside && city_p.creatures < INSIDE_CREATURES) // (Ustengrav Depths' hall: more than 6 at once - and inside
 		city_p.creatures = INSIDE_CREATURES;          //  the frame is the GPU's, a creature 0.1 ms of the game's)
@@ -326,15 +461,22 @@ static void apply_profile(int level, int city, int inside) {
 	creatures_set_max_awake(p->creatures);
 	actors_set_detail(p->sim_m, p->think_every, p->poses);
 	spellfx_set_particle_cap(p->particles);
+	fxm_set_particle_cap(p->particles * 2); // (Skyrim's own effects: theirs is the larger share)
 	weather_set_density(p->rain);
-	const float clutter_m = ride ? fminf(p->near_m, RIDE_CLUTTER_M) : p->near_m;
+	static const float REACH_K[3] = {0.75f, 1.0f, 1.3f}, GRASS_K[3] = {0.7f, 1.0f, 1.4f}, TREE_K[3] = {0.75f, 1.0f, 1.3f};
+	const float clutter_m = (ride ? fminf(p->near_m, RIDE_CLUTTER_M) : p->near_m) * REACH_K[gs->gfx_objects];
 	objects_set_near_fade(clutter_m * 0.78f, clutter_m);
-	actors_set_draw_radius(p->near_m + 2.0f);
+	grass_set_reach(inside || city || !gs->gfx_grass ? 0.0f : p->near_m * GRASS_SHARE * GRASS_K[gs->gfx_grass_reach]); // (the
+	// grass: half the small things' reach - the governor's steps take it in with them)
+	grass_set_density(gs->gfx_grass == 1);
+	objects_set_mid_reach(117.0f * TREE_K[gs->gfx_trees]);
+	actors_set_draw_radius((p->near_m + 2.0f) * REACH_K[gs->gfx_people]);
 	fog_end = p->fog_m > 0.0f ? p->fog_m : terrain_far_radius() * CELL_SIZE_M - 20.0f, far_clip = fog_end + 30.0f;
 	atmosphere_set_edge(fog_end);
+	objects_set_lod_far(fog_end); // (the distant detail to the fog)
 	glFogf(GL_FOG_END, fog_end);
-	game_log("performance: level %d%s%s, governor step %d (land %d rings, fog %.0f m, near %.0f m%s, %d creatures, textures %d)", level,
-	         city ? " in a city" : "", opening ? " (the opening)" : "", govern_step, p->land_rings, fog_end, p->near_m,
+	game_log("performance: level %d%s%s, governor step %d, reach %d (land %d rings, fog %.0f m, near %.0f m%s, %d creatures, textures %d)", level,
+	         city ? " in a city" : "", opening ? " (the opening)" : "", govern_step, reach_step, p->land_rings, fog_end, p->near_m,
 	         ride ? ", small things 22 m: the ride" : "", p->creatures, p->texture_dim);
 }
 
@@ -344,7 +486,7 @@ static void apply_profile(int level, int city, int inside) {
 // step; three seconds all in time and it goes up a little - unless that size was just too much (then not for a while).
 // The governor's nearer reach (below) only once this is as small as it goes
 #define DYN_FLOOR_PIXELS (448 * 256) // (the least: about 448 x 256, a little under the PSP's 480 x 272)
-#define DYN_MIN_SCALE 0.55f
+#define DYN_MIN_SCALE 0.47f // (Dec 19, the user OK: Quality at 960 x 544 to the floor, 451 x 256, was 0.55 - 528 x 299)
 #define DYN_WINDOW 15        // (frames judged: half a second)
 #define DYN_LATE_FRAMES 4    // (this many late in them: a step down)
 #define DYN_DOWN 0.93f       // (a step down: 7% each way, 14% of the pixels)
@@ -359,22 +501,49 @@ static float swap_wait_s; // (last frame's wait in vglSwapBuffers: on the GPU)
 // the log's frame times can't say on what. For 15 s the game draws without one kind of thing at a time (it flickers), the
 // screen's refresh wait off and each frame waited out on the GPU (glFinish), so a frame's time is the game's work plus the
 // GPU's, nothing hidden behind the refresh; the log gets a line a kind: its frame time, and how much less than with all
-enum { MS_ALL, MS_NO_PEOPLE, MS_NO_OBJECTS, MS_NO_TERRAIN, MS_NO_CARTS, MS_NO_SKY, MS_NO_WATER, MS_NO_FX, MS_NO_ARMS, MS_NO_HUD,
+enum { MS_ALL, MS_NO_DITHER, MS_AS_TEST, MS_BARE_CORNERS, MS_NO_PEOPLE, MS_NO_OBJECTS, MS_NO_CUTOUT, MS_NO_DISTANT, MS_NO_TERRAIN, MS_NO_CARTS, MS_NO_SKY, MS_NO_WATER, MS_NO_FX, MS_NO_ARMS, MS_NO_HUD,
+#ifdef OPENSKY_NATIVE // (the native build's own: skygl's switches, one at a time - where its GPU time goes)
+       MS_ONE_STREAM, MS_DEPTH_VRAM, MS_TEX_SMALLER, MS_NO_MIP_BLEND,
+#endif
        MS_HALF_SIZE, MS_ALL_AGAIN, MS_COUNT };
-static const char *const MS_NAME[MS_COUNT] = {"everything", "without people and creatures", "without buildings, trees and things",
+static const char *const MS_NAME[MS_COUNT] = {"everything", "levels handed over at the middle, no dither (as the test)",
+                                              "only what the test drew (sky, land, objects; at the middle)", "buildings without corner light and fog", "without people and creatures", "without buildings, trees and things",
+                                              "without cut-out leaves, grass, fences", "without the distant blocks and trees",
                                               "without the land", "without carts, doors and moving things", "without the sky",
                                               "without water and fish", "without weather, fires and effects",
-                                              "without your arms (first person)", "without the HUD", "at half the size each way",
+                                              "without your arms (first person)", "without the HUD",
+#ifdef OPENSKY_NATIVE
+                                              "native: a stream an input (as before)", "native: depth in main memory (as before)",
+                                              "native: textures a level smaller", "native: no blend between mip levels",
+#endif
+                                              "at half the size each way",
                                               "everything, again"};
 #define MS_WARM_FRAMES 8
 #define MS_FRAMES 30
 static int measure_on, measure_step, measure_frame;
+static int pb_size_mb; // (the parameter buffer's size this start)
+void vglSpillStats(uint32_t *out); // (patches/vitagl.patch: where allocations landed that missed their preferred memory)
 static int test_measure; // (a test run's "measure")
 static int test_no_hud; // (a test run's "hud off": pictures of the scene alone)
+static int test_loading_n; // (a test run's "hud loading N": the loading screen held up)
+static struct { int on, inside, world; float x, z; } save_place; // (a save's own name for where it was: kept while you're there)
+#define SAVE_PLACE_M 150.0f // (... and gone once you're this far off, or somewhere else - a later door's loading said "Solitude")
+static int test_first;     // (a test's "hud first": from your own eyes, whatever the settings)
+static int test_probe;     // (a test's "hud probe": says when you stand inside something - a walkable top over your knees)
+static int test_portrait; // (a test run's "hud portrait": you alone on black, turned to the camera - the menus' mockups)
+static int show_fx, show_spell = -1; // (the Magic menu's showcase: the chosen spell's casting art playing)
+static int portrait;      // (this frame: 1 you alone on black - the pause menu's still; 2 black - the menus' backdrop; 0 the world)
+static int test_no_native; // (a test run's "native off": every pass through vitaGL)
+static int test_world_main; // (a test run's "world main": the world's turn on the main core, as before)
 static int livearea_wait = -1; // (Options' "Use this view for the LiveArea": frames left until the view is taken)
 static unsigned long long measure_cpu_us, measure_gpu_us, measure_from_us;
 static float measure_ms[MS_COUNT][2]; // (each step's: the game's work, the GPU's wait)
 static int ms_skip(int what) {
+	if (portrait) // (1: you alone - no one else, nothing of the world; 2: nothing - an item alone)
+		return what >= MS_NO_PEOPLE && what <= MS_NO_ARMS && (portrait == 2 || what != MS_NO_PEOPLE); // (the world's parts only)
+	if (measure_on && measure_step == MS_AS_TEST) // (the native test program's frame: sky, land, objects, distant blocks)
+		return what == MS_NO_PEOPLE || what == MS_NO_CARTS || what == MS_NO_WATER || what == MS_NO_FX ||
+		       what == MS_NO_ARMS || what == MS_NO_HUD || what == MS_NO_DITHER || what == MS_AS_TEST;
 	return measure_on && measure_step == what;
 }
 
@@ -383,6 +552,24 @@ static void measure_start(void) {
 	vglWaitVblankStart(GL_FALSE);
 	game_log("measure: at %s, %dx%d - a line a kind: frame ms (the game's work + the GPU's wait)", interior_place(), post_max_w(),
 	         post_max_h());
+	// Where the GPU's data is: vitaGL fills the GPU's own memory (CDRAM) first, then spills to main memory, which the GPU reads
+	// slower (others measured on the Vita: vertices +31%, a minified texture 12.6 against 21.1 ms)
+	const size_t vt = vglMemTotal(VGL_MEM_VRAM), vf = vglMemFree(VGL_MEM_VRAM), rt = vglMemTotal(VGL_MEM_RAM),
+	             rf = vglMemFree(VGL_MEM_RAM), pt = vglMemTotal(VGL_MEM_PHYCONT), pf = vglMemFree(VGL_MEM_PHYCONT);
+	game_log("measure: GPU memory (CDRAM) %u MB free of %u; vitaGL's main-memory pool %u MB free of %u; phycont %u MB free of %u",
+	         (unsigned)(vf >> 20), (unsigned)(vt >> 20), (unsigned)(rf >> 20), (unsigned)(rt >> 20), (unsigned)(pf >> 20),
+	         (unsigned)(pt >> 20));
+#ifdef OPENSKY_NATIVE
+	{
+		char note[160];
+		skygl_memory_note(note, sizeof(note));
+		game_log("measure: skygl: %s", note);
+	}
+#endif
+	uint32_t sp[5];
+	vglSpillStats(sp); // (running totals since the start)
+	game_log("measure: since the start: %u MB (%u) of CPU-written GPU data put in CDRAM; %u MB (%u) of GPU data that missed "
+	         "CDRAM, %u MB of it in the heap; parameter buffer %d MB", sp[0] >> 10, sp[1], sp[2] >> 10, sp[3], sp[4] >> 10, pb_size_mb);
 }
 
 // A measurement kept apart from the log (which holds two runs: a Whiterun measure was gone by the next
@@ -391,9 +578,9 @@ static void measure_start(void) {
 static void measure_keep(void) {
 	char text[2048];
 	const Settings *st = menu_settings();
-	int n = snprintf(text, sizeof(text), "== build %s, at %s, up to %dx%d, quality %d, frame rate %d, msaa %d, upscaler %d\n",
+	int n = snprintf(text, sizeof(text), "== build %s, at %s, up to %dx%d, quality %d, frame rate %d, msaa %d, upscaler %d, lean rung %d\n",
 	                 BUILD_STAMP, interior_place(), post_max_w(), post_max_h(), st->performance, st->frame_rate,
-	                 st->msaa, st->upscaler);
+	                 st->msaa, st->upscaler, gxn_rung());
 	for (int k = 0; k < MS_COUNT && n < (int)sizeof(text) - 96; k++)
 		n += snprintf(text + n, sizeof(text) - n, "%-38s %5.1f ms (%4.1f + %4.1f)\n", MS_NAME[k],
 		              measure_ms[k][0] + measure_ms[k][1], measure_ms[k][0], measure_ms[k][1]);
@@ -500,20 +687,67 @@ static void performance_step(int frame, float frame_s) {
 		static float over_t;
 		const unsigned tris = objects_frame_tris();
 		over_t = tris > TRI_BUDGET ? over_t + frame_s : 0.0f; // (more than the Vita draws in a frame, whatever the clock says)
-		if ((slow_t > GOVERN_WAIT_S || over_t > GOVERN_QUICK_S) && govern_step < GOVERN_STEPS)
+		if ((slow_t > GOVERN_WAIT_S || over_t > GOVERN_QUICK_S) && govern_step < GOVERN_STEPS && !test_no_govern)
 			govern_step++, slow_t = fast_t = over_t = 0.0f;
 		else if (fast_t > GOVERN_WAIT_S * 4.0f && govern_step > 0 && tris < TRI_BUDGET * 6 / 10)
 			govern_step--, slow_t = fast_t = 0.0f;
+		{ // (held to 30: the reach out while the frames' work leaves room, in again when one runs close)
+			static float room_t, close_t;
+			const int at_30 = menu_settings()->frame_rate == FPS_30 && !test_no_govern && !memory_short && !govern_step;
+			if (!at_30) {
+				reach_step = 0, room_t = close_t = 0.0f;
+			} else if (lock_busy_s > 0.0f && lock_busy_s < 0.5f) {
+				room_t = lock_busy_s < REACH_ROOM_S ? room_t + frame_s : 0.0f;
+				close_t = lock_busy_s > REACH_CLOSE_S ? close_t + frame_s : fmaxf(0.0f, close_t - frame_s * 0.25f);
+				if (close_t > 0.5f && reach_step > 0)
+					reach_step--, room_t = close_t = 0.0f;
+				else if (room_t > REACH_WAIT_S && reach_step < REACH_STEPS && tris < TRI_BUDGET * 7 / 10)
+					reach_step++, room_t = close_t = 0.0f;
+			}
+		}
 	}
+	static int place_was = INT_MIN;
+	static float place_hold_s; // (a place just left: no textures raised for a while - the new one's loads first)
+	const int place_now = interior_current() >= 0 ? interior_current() : -2 - worlds_current(); // (a house, a city, Tamriel)
+	if (place_now != place_was) {
+		if (place_was != INT_MIN)
+			objects_textures_lower_all(), objects_set_texture_budget(0), place_hold_s = PLACE_TEX_HOLD_S;
+		place_was = place_now;
+	}
+	place_hold_s -= frame_s;
 	if (frame % 30 == 0) {
 		const unsigned heap = perf_heap_free_kb(), vram = perf_gpu_free_kb();
-		const int short_now = heap < HEAP_TIGHT_KB || (vram && vram < VRAM_TIGHT_KB);
+		// (the textures raised near you count as free: they're lowered first - objects.c, over its budget)
+		// (as raised when video memory was last read - it's read every 10 s: lowered since, that's free by now)
+		static unsigned vram_seen = ~0u, raised_then_kb;
+		if (vram != vram_seen)
+			vram_seen = vram, raised_then_kb = objects_texture_raised() >> 10;
+		const unsigned raised_now_kb = raised_then_kb;
+		const int short_now = heap < HEAP_TIGHT_KB || (vram && vram + raised_now_kb < VRAM_TIGHT_KB);
 		const int easy = heap > HEAP_EASY_KB && (!vram || vram > VRAM_EASY_KB);
 		if (short_now && !memory_short)
 			sceClibPrintf("performance: memory short (heap %u KB, vram %u KB free): a step plainer\n", heap, vram);
 		memory_short = short_now ? 1 : easy ? 0 : memory_short;
+		{ // The textures raised near you (objects.c): what's free over the tight line and a margin, at most 24 MB -
+			// a fixed 16 MB took Whiterun's outskirts under it in Vita3K, and memory-short dropped the detail a step
+			const unsigned margin_kb = VRAM_TIGHT_KB + TEX_RAISE_MARGIN_KB, raised_kb = raised_then_kb;
+			const unsigned room_kb = !vram ? 16 * 1024 : vram > margin_kb ? raised_kb + (vram - margin_kb) : raised_kb > (margin_kb - vram) ? raised_kb - (margin_kb - vram) : 0;
+			objects_set_texture_budget(memory_short || place_hold_s > 0.0f || !menu_settings()->gfx_textures ? 0u // (Graphics'
+			                           // Textures near you: Standard)
+			                           : (room_kb < 24 * 1024 ? room_kb : 24 * 1024) << 10);
+		}
+		{ // (the distance features: the far skyline on High only, both let go while memory is short - see objects.c)
+			static int distance_was = -1;
+			const int lod_on = !memory_short, far_on = !memory_short && menu_settings()->performance >= FAR_SKY_LEVEL;
+			if ((lod_on | far_on << 1) != distance_was) {
+				distance_was = lod_on | far_on << 1;
+				objects_set_distance_allowed(lod_on, far_on);
+				game_log("performance: distant cells %s, far skyline %s", lod_on ? "on" : "off (memory short)",
+				         far_on ? "on" : memory_short ? "off (memory short)" : "off (the detail setting)");
+			}
+		}
 		static int swept_at = -100000;
-		if (vram && vram < VRAM_TIGHT_KB && stream_pending() == 0 && frame - swept_at > 300) { // (textures nothing shows any more: freed)
+		if (vram && vram + raised_now_kb < VRAM_TIGHT_KB && stream_pending() == 0 && frame - swept_at > 300) { // (textures nothing shows any more: freed)
 			swept_at = frame;
 			const int freed = objects_release(0);
 			if (freed)
@@ -523,6 +757,7 @@ static void performance_step(int frame, float frame_s) {
 	// (in a walled city - or Helgen during the opening, its crowd and fires - a step plainer)
 	const int city = (worlds_current() > 0 || (intro_active() && !intro_stage())) && interior_current() < 0;
 	const int level = menu_settings()->performance - city;
+	objects_set_smoke(menu_settings()->gfx_smoke);
 	apply_profile(level - (memory_short && level > 0 ? 1 : 0) < 0 ? 0 : level - (memory_short && level > 0 ? 1 : 0), city,
 	              interior_current() >= 0);
 }
@@ -619,9 +854,8 @@ static void killmoves_init(const char *pack_dir) {
 
 // Whether a killmove is wanted now: Skyrim's KillMove on, half the blows that would end the last foe (a sneak
 // attack's, always), none from the saddle
-#define KILLMOVES_ON 0 // (Nov 7: off - the user would rather lose them than have the clunky cut; 1 brings them back)
-static int killmove_wanted(int unseen) {
-	if (!KILLMOVES_ON || killmove_left > 0.0f || riding_mounted())
+static int killmove_wanted(int unseen) { // (the Gameplay option: Skyrim's on by default - the user's Dec 19 ask)
+	if (!menu_settings()->killmoves || killmove_left > 0.0f || riding_mounted())
 		return 0;
 	const float chance = autotest_active() ? 1.0f : KILLMOVE_CHANCE; // (a test run: every time, to be seen)
 	return unseen || (float)(rand() % 1000) / 1000.0f < chance;
@@ -648,7 +882,8 @@ static int killmove_begin(int v, int which, const float feet[3], float yaw_deg) 
 	                     feet[2] - cosf(r) * k->ahead + sinf(r) * k->side};
 	char clip[24];
 	snprintf(clip, sizeof(clip), "km_%s_v", k->name);
-	if (!creatures_killmove(v, clip, at, r + k->turn))
+	if (!creatures_killmove(v, clip, at, -r + k->turn)) // (a creature's heading turns the other way to the view's yaw:
+	                                                    //  r + turn faced it away but for due north or south)
 		return 0;
 	killmove_victim = v;
 	snprintf(killmove_clip, sizeof(killmove_clip), "km_%s_k", k->name);
@@ -697,9 +932,9 @@ static int power_is(const char *name) {
 	return on && !strcmp(on, name);
 }
 
-// Harm taken: the difficulty's share - none while ethereal
+// Harm taken: the difficulty's share - none while ethereal, or in a killmove (Skyrim's paired scenes)
 static float taken_mult(void) {
-	return ethereal_left > 0.0f ? 0.0f : menu_damage_taken_mult() * (power_is(T_SPEL_000AA026_FULL0) ? 0.5f : 1.0f);
+	return ethereal_left > 0.0f || killmove_left > 0.0f ? 0.0f : menu_damage_taken_mult() * (power_is(T_SPEL_000AA026_FULL0) ? 0.5f : 1.0f);
 }
 static float tk_eye[3], tk_look[3]; // (the aim's ray this frame: Telekinesis reaches along it)
 static int modal_before;
@@ -1090,8 +1325,11 @@ static int load_game(int slot, Player *p, float *yaw, float *pitch, Vitals *v) {
 	SaveInfo list[SAVE_SLOTS]; // (where it was: the save's own words for it)
 	const int n = save_list(list, SAVE_SLOTS);
 	for (int i = 0; i < n; i++)
-		if (list[i].slot == slot && list[i].place[0] && strcmp(list[i].place, "Earlier save"))
+		if (list[i].slot == slot && list[i].place[0] && strcmp(list[i].place, "Earlier save")) {
 			interior_set_place(list[i].place);
+			save_place.on = 1, save_place.inside = interior_current(), save_place.world = worlds_current();
+			save_place.x = p->x, save_place.z = p->z;
+		}
 	return 1;
 }
 
@@ -1236,7 +1474,20 @@ static int apply_save(const SaveGame *g, Player *p, float *yaw, float *pitch, Vi
 }
 
 // What the player carries, with perks (Conditioning: heavy armour worn weighs nothing...)
+static float carried_weight_now(void);
+
+// (worked out four times a second, not every frame: the worn armour's perks walked for each piece cost the main core
+// ~1 ms a frame; real time, so it keeps up with a menu open)
 static float carried_weight(void) {
+	static float w;
+	static unsigned long long at;
+	const unsigned long long now = stream_now_us();
+	if (!at || now - at > 250000ull)
+		w = carried_weight_now(), at = now;
+	return w;
+}
+
+static float carried_weight_now(void) {
 	float w = items_carried();
 	if (!perks_taken_count())
 		return w;
@@ -1531,8 +1782,13 @@ static void boot_step(const char *what) {
 // A trivial shader compiled: whether the shader compiler is there (the game's every shader
 // is compiled as it starts)
 static int shader_compiler_works(void) {
+#ifdef OPENSKY_NATIVE // (the native build: whether its precompiled set is there - the clear's, which it always has)
+	const char *src = SKYGL_CLEAR_FS;
+	const GLuint sh = glCreateShader(GL_CG_FRAGMENT_SHADER_EXT);
+#else
 	static const char *src = "float4 main(uniform float4 u_c) : COLOR { return u_c; }\n";
 	const GLuint sh = glCreateShader(GL_FRAGMENT_SHADER);
+#endif
 	if (!sh)
 		return 0;
 	glShaderSource(sh, 1, &src, NULL);
@@ -1543,7 +1799,7 @@ static int shader_compiler_works(void) {
 	return ok != 0;
 }
 
-static int file_exists(const char *path) {
+static int __attribute__((unused)) file_exists(const char *path) {
 	SceIoStat st;
 	return sceIoGetstat(path, &st) >= 0;
 }
@@ -1559,6 +1815,51 @@ static void old_names_step(void) {
 		snprintf(is, sizeof(is), "ux0:data/opensky_%s", names[i]);
 		if (sceIoGetstat(is, &st) < 0 && sceIoGetstat(was, &st) >= 0)
 			sceIoRename(was, is);
+	}
+}
+
+// Out of jail: the player set down on the navmesh's floor under them, once it has streamed in (1 when done)
+static int jail_floor_under(Player *pl) {
+	NavRef on;
+	float np[3];
+	if (!navmesh_nearest(pl->x, pl->feet - 1.0f, pl->z, JAIL_FLOOR_M, &on, np) ||
+	    hypotf(np[0] - pl->x, np[2] - pl->z) > 2.0f)
+		return 0;
+	if (np[1] < pl->feet - 0.3f)
+		game_log("crime: out of jail - set down %.1f m onto the floor", pl->feet - np[1]);
+	if (np[1] < pl->feet)
+		pl->feet = np[1] + 0.05f, pl->vy = 0.0f;
+	return 1;
+}
+
+// The world's turn - creatures, followers, people and the actors' own update - on the second core while this one draws
+// the land and the buildings (mainthread.c): read here, started before the land's drawn, waited for before the people are
+// posed and drawn. The game's own logic between sees the world as it was last frame (as it saw the frame's start before)
+typedef struct {
+	float dt, slow, feet[3], yaw, hours, cam_x, cam_z;
+	int sneaking, place, have_actors;
+} WorldTurn;
+static WorldTurn world_turn;
+static int world_turn_due;
+
+static void world_turn_run(void *p) {
+	const WorldTurn *w = p;
+	creatures_update(w->dt * w->slow, w->feet, w->sneaking, w->place); // (Slow Time: the world slowed)
+	followers_update(w->dt, w->feet, w->yaw, w->place);
+	people_update(w->dt, w->place);
+	wordfx_update(w->dt);
+	if (w->have_actors)
+		actors_update(w->dt, w->hours, w->cam_x, w->cam_z);
+}
+
+// (a turn read but not started - the frame went another way before the drawing: run here, now)
+static void world_turn_flush(void) {
+	world_job_wait();
+	if (world_turn_due) {
+		world_turn_due = 0;
+		mainthread_set_parallel(0);
+		world_job_start(world_turn_run, &world_turn);
+		mainthread_set_parallel(!test_world_main);
 	}
 }
 
@@ -1586,8 +1887,34 @@ int main(void) {
 	// The GPU sorts each frame's triangles into screen tiles in its parameter buffer; when a
 	// frame has more than fits, it stops to draw what it has and starts again (a "partial
 	// render", costly whatever the resolution). Whiterun's 200k triangles a frame were near
-	// the default 16 MB. (Main memory, not video memory.)
-	vglSetParamBufferSize(32 * 1024 * 1024);
+	// the default 16 MB. It comes out of CDRAM (Dec 15: vitaGL's CDRAM pool was 80 MB beside 32 MB of it, of the game's 112;
+	// another engine measured 92 free beside 16 MB): the GPU's fast memory was full and spilling textures and models to
+	// main memory, so back to 16 MB - "pb=32" in ux0:data/opensky_native.txt for the former
+#ifdef OPENSKY_NATIVE // (Dec 16 Measure at 960x544: depth in video memory -9 ms - the sign of partial renders; 36 MB free)
+	int pb_mb = 32;
+#else
+	int pb_mb = 16;
+#endif
+	{
+		SceUID fd = sceIoOpen("ux0:data/opensky_native.txt", SCE_O_RDONLY, 0);
+		if (fd >= 0) {
+			char text[128] = {0};
+			sceIoRead(fd, text, sizeof(text) - 1);
+			sceIoClose(fd);
+#ifdef OPENSKY_NATIVE
+			const char *at = strstr(text, "native_pb=");
+			if (at)
+				at += 7; // (the native build's own key: the file is shared)
+#else
+			const char *at = strstr(text, "pb=");
+#endif
+			if (at)
+				pb_mb = atoi(at + 3);
+			pb_mb = pb_mb < 16 ? 16 : pb_mb > 96 ? 96 : pb_mb;
+		}
+	}
+	vglSetParamBufferSize(pb_mb * 1024 * 1024);
+	pb_size_mb = pb_mb;
 	// The shaders, once compiled, kept on the card and read back at every start after (vitaGL's HAVE_SHADER_CACHE): the
 	// game's every shader compiled at each start was much of its wait, 13 s of it the post-processing's (Nov 8)
 	vglSetShaderCachePath("ux0:data/opensky_shaders");
@@ -1610,13 +1937,23 @@ int main(void) {
 	const GLboolean fell_back = vglInitExtended(0, SCREEN_W, SCREEN_H, 8 * 1024 * 1024,
 	                                            msaa ? SCE_GXM_MULTISAMPLE_2X : SCE_GXM_MULTISAMPLE_NONE);
 	boot_log(msaa ? "2x MSAA on" : "2x MSAA off");
+	{
+		char pbl[48];
+		snprintf(pbl, sizeof(pbl), "parameter buffer %d MB", pb_mb);
+		boot_log(pbl);
+	}
 	boot_log(fell_back ? "graphics up (at a smaller size than asked)" : "graphics up");
 	vglWaitVblankStart(GL_TRUE); // (frames shown on the screen's refresh: no tearing; 30 fps waits for two)
 	sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG);
+#ifdef OPENSKY_NATIVE // (the native build: no compiler - its shaders come with it, precompiled: skygl)
+	if (!shader_compiler_works()) {
+		boot_log("THE SHADER SET IS MISSING: the native build's precompiled shaders weren't found - red screen");
+#else
 	boot_log(file_exists("ur0:data/libshacccg.suprx") || file_exists("ur0:data/external/libshacccg.suprx")
 	             ? "ur0:data/libshacccg.suprx is there" : "ur0:data/libshacccg.suprx is NOT there");
 	if (!shader_compiler_works()) {
 		boot_log("NO SHADER COMPILER: a test shader didn't compile (run ShaRKF00D) - red screen");
+#endif
 		for (;;) { // (red until START: the game can't draw anything without it)
 			SceCtrlData pad;
 			sceCtrlPeekBufferPositive(0, &pad, 1);
@@ -1628,6 +1965,12 @@ int main(void) {
 		}
 	}
 	boot_log("shader compiler found");
+#ifndef OPENSKY_NATIVE
+	{ // (the native build's clear, compiled here so the shader set has it: shaderset.c)
+		static const char *const clear_attr[1] = {"position"};
+		shader_program("skygl clear", SKYGL_CLEAR_VS, SKYGL_CLEAR_FS, clear_attr, 1);
+	}
+#endif
 	ui_init(PACK_DIR, SCREEN_W, SCREEN_H); // (first: the loading steps are shown)
 	boot_ui = 1;
 	boot_step("the world's light");
@@ -1637,11 +1980,13 @@ int main(void) {
 	water_init();
 	boot_step("fish");
 	fish_init(PACK_DIR);
+	grass_init(PACK_DIR);
 	boot_step("skills, magic and perks");
 	skills_init(PACK_DIR);
 	chargen_init(PACK_DIR);
 	stones_init(PACK_DIR);
 	magic_init(PACK_DIR);
+	fxm_init(PACK_DIR); // (the spells' own look: Skyrim's effect models)
 	perks_init(PACK_DIR);
 	boot_step("the map");
 	worldmap_init(PACK_DIR);
@@ -1649,11 +1994,13 @@ int main(void) {
 	terrain_init(PACK_DIR, WORLD);
 	stream_init();
 	boot_step("objects");
+	gxn_init(); // (native sceGxm drawing in vitaGL's frame: the SceGxm switch)
 	objects_init(PACK_DIR, WORLD);
 	boot_step("paths");
 	navmesh_init(PACK_DIR, WORLD);
 	ways_init(PACK_DIR);
 	boot_step("people");
+	mainthread_init(); // (the world's turn on the second core: mainthread.c)
 	actors_init(PACK_DIR);
 	boot_step("dialogue");
 	talk_init(PACK_DIR);
@@ -1691,6 +2038,7 @@ int main(void) {
 	locks_init(PACK_DIR);
 	lockpick_init(PACK_DIR);
 	preview_init(PACK_DIR);
+	loadscreen_init(PACK_DIR); // (Skyrim's loading screens: models and lore, from the player's files)
 	boot_step("voices");
 	voice_init(PACK_DIR);
 	menu_init(); // (after music/voice/ui: it applies the saved settings to them)
@@ -1866,14 +2214,15 @@ int main(void) {
 		// one, the race menu (Up / Down race, Left / Right face, CROSS begins). They have the
 		// pad; the world stands still behind them.
 		static int title_loading; // (the title's Continue: the list of saves open; backing out loads the newest)
-		static int stage = -1, title_sel, race_sel, face_sel, front_load;
+		static int stage = -1, title_sel, race_sel, face_sel, front_load, title_press = 1;
 		static int dialogue_with = -1, dialogue_topics, dialogue_vendor = -1, dialogue_follow = 99, dialogue_service = 99,
-		           dialogue_ride = 99, dialogue_end = 99, // (dialogue_end: "Goodbye." - nothing to say)
+		           dialogue_ride = 99, dialogue_carriage = 99, dialogue_end = 99, // (dialogue_end: "Goodbye." - nothing to say)
 		           souls_this_frame; // (talking: to whom, its choices)
 		static unsigned front_before;
 		if (stage < 0) {
 			save_init();
 			stage = !autotest_active() || autotest_title() ? STAGE_TITLE : STAGE_RACE; // (a test run: a new game)
+			title_press = !autotest_active() || autotest_title(); // (a test run: straight to the menu - but a "title" run as it comes)
 			title_sel = 0; // (the first of the list: Continue - or with no save yet, New Game)
 			front_before = pad.buttons;
 		}
@@ -1890,32 +2239,45 @@ int main(void) {
 					ui_title(0);
 					ui_credits("", 0.0f);
 				}
+			} else if (stage == STAGE_TITLE && title_press) { // (Skyrim's start: its emblem, "press any button")
+				ui_menu(NULL, NULL, 0, 0);
+				ui_title(2);
+				if (now & (SCE_CTRL_CROSS | SCE_CTRL_CIRCLE | SCE_CTRL_START | SCE_CTRL_TRIANGLE | SCE_CTRL_SQUARE))
+					title_press = 0;
 			} else if (stage == STAGE_TITLE) {
-				static const char *const title_items[3] = {"Continue", "New Game", "Credits"};
-				const int has_save = save_latest() >= 0, items = has_save ? 3 : 2;
+				// (Skyrim's main menu, in its own words: Continue the newest save, New, Load one of them, Credits)
+				const char *const all_items[4] = {ui_word("$CONTINUE", "Continue"), ui_word("$NEW", "New"), ui_word("$LOAD", "Load"),
+				                                  ui_word("$CREDITS", "Credits")};
+				const int has_save = save_latest() >= 0;
+				const char *title_items[4];
+				int picks[4], items = 0;
+				for (int k = 0; k < 4; k++)
+					if (has_save || k == 1 || k == 3)
+						picks[items] = k, title_items[items++] = all_items[k];
 				if (title_sel >= items)
 					title_sel = 0;
 				if (now & SCE_CTRL_UP)
 					title_sel = (title_sel + items - 1) % items;
 				if (now & SCE_CTRL_DOWN)
 					title_sel = (title_sel + 1) % items;
-				const int pick = title_sel + (has_save ? 0 : 1); // (0 Continue, 1 New Game, 2 Credits)
-				if ((now & SCE_CTRL_CROSS) && pick == 2) { // (the game's makers credited: one page)
+				const int pick = picks[title_sel]; // (0 Continue, 1 New, 2 Load, 3 Credits)
+				if ((now & SCE_CTRL_CROSS) && pick == 3) { // (the game's makers credited: one page)
 					credits = 1;
 				} else if (now & SCE_CTRL_CROSS) {
-					title_sel = pick; // (Continue 0, New Game 1 - as it was)
 					ui_menu(NULL, NULL, 0, 0);
 					ui_title(0);
-					if (title_sel != 0) // (a new character: the race's first preset - not a loaded save's look)
+					if (pick == 1) // (a new character: the race's first preset - not a loaded save's look)
 						memset(&player_look, 0, sizeof(player_look)), look_old_picks = 0;
-					if (title_sel == 0)
-						stage = STAGE_PLAY, title_loading = 2; // (Continue: your saves to pick from, once X is let go) // (Continue: your saves to pick from)
+					if (pick == 0)
+						stage = STAGE_PLAY, front_load = 1; // (Continue: straight into the newest save, as Skyrim)
+					else if (pick == 2)
+						stage = STAGE_PLAY, title_loading = 2; // (Load: your saves to pick from, once X is let go)
 					else if (intro_ready())
 						begin_opening = 1; // (Helgen: the race menu comes at INFO 0003F88B)
 					else
 						stage = STAGE_RACE;
 				} else {
-					ui_title(1); // (Skyrim's: its name on black; Continue only with a save)
+					ui_title(1); // (Skyrim's: its emblem in the fog; Continue and Load only with a save)
 					{ // (the build; and if the data on the card is another build's - the .vpk copied, not installed)
 						static char note[112];
 						static int checked, mismatch;
@@ -1937,7 +2299,7 @@ int main(void) {
 						}
 						ui_title_note(note, mismatch);
 					}
-					ui_menu("OpenSKY", title_items + (has_save ? 0 : 1), items, title_sel);
+					ui_menu("OpenSKY", title_items, items, title_sel);
 				}
 			}
 			if (begin_opening) { // A new game from the cart (the character chosen at the lineup)
@@ -2035,6 +2397,16 @@ int main(void) {
 			menu_pad.buttons &= ~(SCE_CTRL_START | SCE_CTRL_TRIANGLE);
 		int menu = front ? MENU_PAUSED : menu_update(&menu_pad);
 		perf_end(PERF_INPUT);
+		{ // (the menus' backdrop: you alone, black, or the world - in the saddle, seated or a beast: no still of you)
+			int b = test_portrait ? test_portrait : stage == STAGE_PLAY && menu == MENU_PAUSED && was_paused ? menu_backdrop() : 0;
+			// (not on the frame it opens: that frame's world is the saves' picture)
+			float seat_at[3], seat_h;
+			if (b == 1 && (riding_mounted() || beast_active() || actors_player_seated(seat_at, &seat_h) || dead_t >= 0.0f))
+				b = 2;
+			portrait = b;
+			actors_only_player(portrait == 1);
+			ui_backdrop(portrait != 0);
+		}
 		if (menu == MENU_QUIT)
 			break;
 		// Picking a lock: it has the pad, the game stands still
@@ -2096,15 +2468,9 @@ int main(void) {
 			pad.buttons = 0;
 			pad.lx = pad.ly = pad.rx = pad.ry = 128;
 		}
-		if (killmove_left > 0.0f) {
-			// Movement lock released instantly when victim HP hits 0 / ragdolls / death animation finishes,
-			// or when the player inputs movement after the lethal blow has landed
-			if ((killmove_victim >= 0 && creatures_killmove_done(killmove_victim)) ||
-			    (killmove_t > 0.8f && (abs((int)pad.lx - 128) > 30 || abs((int)pad.ly - 128) > 30 ||
-			     (pad.buttons & (SCE_CTRL_UP | SCE_CTRL_DOWN | SCE_CTRL_LEFT | SCE_CTRL_RIGHT))))) {
-				killmove_left = 0.0f, killmove_victim = -1;
-				actors_player_scene(NULL, 0.0f);
-			}
+		if (killmove_left > 0.0f && killmove_victim >= 0 && creatures_killmove_done(killmove_victim)) {
+			killmove_left = 0.0f, killmove_victim = -1; // (as Skyrim's: no breaking out - the pair plays through)
+			actors_player_scene(NULL, 0.0f);
 		}
 		if (dead_t >= 0.0f || killmove_left > 0.0f) { // (dying, or in a killmove: no control - the view's
 			pad.buttons = 0;                         //  still yours to turn about a killmove)
@@ -2244,7 +2610,10 @@ int main(void) {
 		buttons_before = pad.buttons;
 		// Sitting: the seat's clips move you; the stick, CIRCLE or CROSS gets you up
 		float seat_pos[3], seat_yaw;
+		static int seated_last;
 		const int seated = actors_player_seated(seat_pos, &seat_yaw);
+		const int was_seated = seated_last && !seated;
+		seated_last = seated;
 		// In bed: lying down, the Sleep menu, then getting up once it's closed
 		static int in_bed, bed_menu;
 		if (seated == 2 && in_bed && !bed_menu) {
@@ -2441,11 +2810,13 @@ int main(void) {
 		}
 		(void)dpad_tap;
 		// (Skyrim's opening is seen in first person till you're asked who you are)
-		const int third_person = (opts->third_person && !intro_first_person()) || stage == STAGE_RACE || killmove_left > 0.0f ||
-		                         beast_active();
+		const int third_person = (opts->third_person && !intro_first_person() && !test_first) || stage == STAGE_RACE || killmove_left > 0.0f ||
+		                         beast_active() || portrait == 1;
 		view_fov = (float)(third_person ? opts->fov_third : opts->fov_first); // (the options' field of view)
 		if (view_fov < 50.0f || view_fov > 90.0f)
 			view_fov = FOV_Y; // (Beast Form: seen from behind, as Skyrim's)
+		if (portrait == 1)
+			view_fov = 24.0f; // (the still: a long lens - no looking up at you)
 		// TRIANGLE / SQUARE: the right / left hand casts (debug controls: R + TRIANGLE held
 		// fast-forwards time instead)
 		const int time_fast = opts->debug && sprinting && (pad.buttons & SCE_CTRL_TRIANGLE);
@@ -2608,6 +2979,7 @@ int main(void) {
 					items_add(arrow, -1);
 					actors_player_attack("bow_release");
 					sfx_play("bow_fire", 0.7f, 0.0f);
+					game_log("bow: loosed (model %d, %.0f m/s, drawn %.2f)", model, speed * (0.5f + 0.5f * drawn), drawn);
 				}
 				draw_s = -1.0f;
 			}
@@ -3037,7 +3409,20 @@ int main(void) {
 				player.x = opening.pos[0], player.feet = opening.pos[1], player.z = opening.pos[2], player.vy = 0.0f;
 			else if (seated) // (on a seat: where its clip puts you, through its own collision)
 				player.x = seat_pos[0], player.z = seat_pos[2], player.vy = 0.0f;
-			else {
+			else if (jail_land_s > 0.0f && (jail_land_s -= dt) > 0.0f && jail_floor_under(&player)) // (out of jail: Whiterun's
+				jail_land_s = 0.0f; //  release marker stands 5 m over its steps - a tester woke in the sky and fell to his death)
+			else if (was_seated) { // (just up: onto the floor - a bedroll's get-up stepped off Bleak Falls Temple's ledge, its
+				NavRef at;            //  marker a little under the floor: you fell through, back to the door. The navmesh's nearest)
+				float p[3];
+				if (navmesh_nearest_level(player.x, player.feet, player.z, SEAT_FLOOR_M, 1.2f, &at, p) && // (this floor's, not a hall's below)
+				    (hypotf(p[0] - player.x, p[2] - player.z) > 0.15f || fabsf(p[1] - player.feet) > 0.1f)) {
+					game_log("seat: up at %.1f %.1f %.1f - onto the floor at %.1f %.1f %.1f", player.x, player.feet, player.z, p[0], p[1],
+					         p[2]);
+					player.x = p[0], player.feet = p[1], player.z = p[2];
+				}
+				player.vy = 0.0f;
+				game_log("seat: up, standing at %.1f %.1f %.1f", player.x, player.feet, player.z);
+			} else {
 				perf_begin(PERF_MOVE);
 				collision_move(&player, dx, dz, dt);
 				if (shove[0] != 0.0f || shove[1] != 0.0f) { // (a draugr's Unrelenting Force: flung back, slowing)
@@ -3063,7 +3448,8 @@ int main(void) {
 				CollisionBlockers b = collision_last_blockers();
 				float terrain = 0.0f;
 				terrain_height_at(player.x, player.z, &terrain);
-				sceClibPrintf("STUCK at x=%.2f z=%.2f feet=%.2f (terrain %.2f) cell (%d,%d) yaw=%.0f | wall: %s (contact y=%.2f) | "
+				static int stuck_told;
+				if (stuck_told++ < 40) game_log("STUCK at x=%.2f z=%.2f feet=%.2f (terrain %.2f) cell (%d,%d) yaw=%.0f | wall: %s (contact y=%.2f) | "
 				              "surface above step: %s (y=%.2f)\n",
 				              player.x, player.z, player.feet, terrain, terrain_cell_x(player.x), terrain_cell_y(player.z), yaw,
 				              b.wall_tag >= 0 ? objects_model_name(b.wall_tag) : "none", b.wall_y,
@@ -3160,12 +3546,12 @@ int main(void) {
 				                    (magic_muffled() || effects_muffled() ? 0.3f : 1.0f)); // (the spell, an enchantment)
 				perf_end(PERF_GAME);
 				perf_begin(PERF_AI);
-				creatures_update(dt * slow_time_mult, feet_at, sneaking, interior_current()); // (Slow Time: the world slowed)
+				world_turn_flush(); // (last frame's, if it never got its turn)
+				world_turn = (WorldTurn){.dt = dt, .slow = slow_time_mult, .feet = {feet_at[0], feet_at[1], feet_at[2]}, .yaw = yaw,
+				                         .sneaking = sneaking, .place = interior_current()};
+				world_turn_due = 1; // (creatures, followers, people: run on the second core as the land's drawn)
 				// Crime (crime.c): what was stolen where someone saw, the guards after you
 				crime_set_player(feet_at, sneaking, effects_invisible() ? 0.0f : 1.0f);
-				followers_update(dt, feet_at, yaw, interior_current());
-				people_update(dt, interior_current());
-				wordfx_update(dt);
 				const int theft = items_take_theft() + loot_take_theft();
 				if (!intro_active() || intro_stage() > 0) { // (not in Helgen before the keep)
 					if (theft > 0)
@@ -3206,10 +3592,11 @@ int main(void) {
 						game_log("perks: a spell absorbed (%.0f magicka)", magic);
 						magic = 0.0f;
 					}
-					if (magic > 0.0f && magic_ward() > 0.0f) { // (a ward up: half the spell turned - Ward Absorb: a share to magicka)
-						shot -= magic * m * 0.5f;
-						vitals.magicka = fminf(vitals.max_magicka, vitals.magicka + magic * perks_apply(EP_MOD_WARD_ABSORB, 0.0f, NULL));
-						magic *= 0.5f;
+					if (magic > 0.0f && magic_ward() > 0.0f) { // (a ward up: the spell stopped till it breaks - Ward Absorb: a share to magicka)
+						const float through = magic_ward_take(magic), stopped = magic - through;
+						shot -= stopped * m;
+						vitals.magicka = fminf(vitals.max_magicka, vitals.magicka + stopped * perks_apply(EP_MOD_WARD_ABSORB, 0.0f, NULL));
+						magic = through;
 					}
 					if (magic > 0.0f) {
 						static const uint32_t fire_kw = 0x0001ceadu; // (MagicDamageFire: a mage's bolt)
@@ -3241,19 +3628,21 @@ int main(void) {
 				// chills your stamina too, as Skyrim's does)
 				int element = 0;
 				const float breath_in = creatures_take_breath(&element) * taken_mult();
-				const float breath = breath_in * (magic_ward() > 0.0f ? 0.5f : 1.0f); // (a ward up: half of it turned)
-				if (breath_in > 0.0f && magic_ward() > 0.0f) // (Ward Absorb: what it turned, a share to magicka)
-					vitals.magicka = fminf(vitals.max_magicka, vitals.magicka + breath * perks_apply(EP_MOD_WARD_ABSORB, 0.0f, NULL));
-				if (breath > 0.0f && dead_t < 0.0f) {
-					const int av = element == ELEMENT_FROST ? 43 : 41;
+				const float breath = magic_ward_take(breath_in); // (a ward up: stopped till it breaks)
+				if (breath_in > breath) // (Ward Absorb: what it stopped, a share to magicka)
+					vitals.magicka = fminf(vitals.max_magicka, vitals.magicka + (breath_in - breath) * perks_apply(EP_MOD_WARD_ABSORB, 0.0f, NULL));
+				if (breath > 0.0f && dead_t < 0.0f) { // (a dragon's breath, a mage's stream - Flames, Frostbite, Sparks)
+					const int av = element == ELEMENT_FROST ? 43 : element == ELEMENT_SHOCK ? 42 : 41;
 					const float res = fminf(0.85f, fmaxf(-1.0f, (perks_av(av) + effects_av(av)) / 100.0f));
 					vitals.health -= breath * (1.0f - res), vitals.shown_for = 0.0f;
-					if (element == ELEMENT_FROST)
+					if (element == ELEMENT_FROST) // (Skyrim's: frost your stamina too, lightning half again from your magicka)
 						vitals.stamina = fmaxf(0.0f, vitals.stamina - breath * (1.0f - res));
+					if (element == ELEMENT_SHOCK)
+						vitals.magicka = fmaxf(0.0f, vitals.magicka - breath * 0.5f * (1.0f - res));
 					if (vitals.health <= 0.0f) {
 						vitals.health = 0.0f, dead_t = 0.0f;
 						ui_notice("You died.", DEATH_RESPAWN_S);
-						log_death("a dragon's breath", 0.0f, player.x, player.feet, player.z);
+						log_death("a breath or a stream (fire, frost, lightning)", 0.0f, player.x, player.feet, player.z);
 					}
 				}
 				{ // A draugr's shout: Unrelenting Force's push, Frost Breath's cold, Disarm
@@ -3422,6 +3811,8 @@ int main(void) {
 			ui_vitals(vitals.health / vitals.max_health, vitals.magicka / vitals.max_magicka,
 			          vitals.stamina / vitals.max_stamina, vitals.breath / vitals.max_breath,
 			          menu_settings()->hud_bar_fade ? vitals_hud_alpha(&vitals) : 1.0f); // (the options': fading when full, or always shown)
+			ui_charges(-1.0f, -1.0f); // (an enchanted weapon's charge: in the inventory's item card, as Skyrim has it - off the
+			// HUD at the user's word, Dec 19)
 		}
 		perf_lap("loot_ext");
 		float cam_x = opening.eye_set ? opening.eye[0] : player.x, cam_z = opening.eye_set ? opening.eye[2] : player.z;
@@ -3437,12 +3828,17 @@ int main(void) {
 		if (!indoors) { // (the exterior stays loaded but idle while inside)
 			terrain_update(cam_x, cam_z);
 			objects_update(cam_x, cam_z);
+			grass_update(cam_x, cam_z, 1);
 			navmesh_update(cam_x, cam_z);
 		}
 		perf_end(PERF_STREAM);
-		perf_begin(PERF_AI);
-		actors_update(dt, lighting_sky()->hours, cam_x, cam_z);
-		perf_end(PERF_AI);
+		if (world_turn_due) // (with the world's turn, on the second core)
+			world_turn.hours = lighting_sky()->hours, world_turn.cam_x = cam_x, world_turn.cam_z = cam_z, world_turn.have_actors = 1;
+		else {
+			perf_begin(PERF_AI);
+			actors_update(dt, lighting_sky()->hours, cam_x, cam_z);
+			perf_end(PERF_AI);
+		}
 		perf_begin(PERF_GAME);
 		perf_lap("activate_prep");
 		// CIRCLE: whatever the crosshair is on (Skyrim's: the nearest thing along where you
@@ -3559,8 +3955,11 @@ int main(void) {
 		}
 		if (pressed && aim == AIM_HORSE && !riding_mounted()) { // Into the saddle
 			float at[3];
-			if (riding_mount(at, &yaw)) // (no horse of yours: nothing - its position was left unset, and you were nowhere)
+			if (riding_mount(at, &yaw)) { // (no horse of yours: nothing - its position was left unset, and you were nowhere)
 				player.x = at[0], player.feet = at[1] + 0.05f, player.z = at[2], player.vy = 0.0f;
+				if (riding_take_stolen()) // (the stables' horse taken without paying: a crime, if seen)
+					crime_commit(CRIME_HORSE, 0, at, -1);
+			}
 			pressed = 0;
 		} else if (pressed && riding_mounted() && aim != AIM_PERSON) { // Down (and through the door, if that's what it was)
 			float at[3];
@@ -3602,6 +4001,8 @@ int main(void) {
 				n += services_topics(aim_index, opts + n, 11 - n);
 				dialogue_ride = n; // (the stablemaster: a horse)
 				n += riding_topics(aim_index, opts + n, 11 - n);
+				dialogue_carriage = n; // (a carriage driver: the holds' capitals)
+				n += carriage_topics(aim_index, opts + n, 11 - n);
 				dialogue_end = n; // ("Goodbye.": past every range - it once fell in the stablemaster's, Skulvar's line in anyone's mouth)
 				talk_to = talk_again ? -1 : aim_index; // (talking again: no greeting over what they've said)
 				if (n > 0) {
@@ -3988,6 +4389,11 @@ int main(void) {
 		int request = menu_take_request(&request_slot);
 		if (test_travel >= 0) // (an autotest's "travel": as if picked on the map)
 			request = MENU_TRAVEL, request_slot = test_travel, test_travel = -1;
+		{ // (a carriage paid for: there, as the map's travel)
+			const int ride = carriage_take_travel();
+			if (ride >= 0)
+				request = MENU_TRAVEL, request_slot = ride;
+		}
 		if (request == MENU_SAVE && intro_active() && !intro_stage()) {
 			ui_notice("You can't save right now", 3.0f); // (Helgen, before the keep: as Skyrim)
 		} else if (request == MENU_SAVE) {
@@ -4031,7 +4437,7 @@ int main(void) {
 				ui_notice(text, 3.0f);
 			}
 		} else if (title_loading == 1 && request != MENU_LOAD && !menu_is_open()) {
-			front_load = 1; // (backed out of the list: the newest, as before)
+			title_loading = 0, stage = STAGE_TITLE; // (backed out of the list: the title again, as Skyrim)
 		}
 		if (request == MENU_LOAD || front_load) {
 			title_loading = 0;
@@ -4117,8 +4523,13 @@ int main(void) {
 						game_log("autotest: door %d '%s' (%.1f %.1f %.1f)", k, labels[k] ? labels[k] : "", doors[k][0], doors[k][1], doors[k][2]);
 					if (dn < nd)
 						player.x = doors[dn][0], player.feet = doors[dn][1] + 0.3f, player.z = doors[dn][2], player.vy = 0.0f, airborne = 0;
-				} else if (sscanf(act.arg, "%f %f %f", &wx, &wy, &wz) == 3)
+				} else if (sscanf(act.arg, "%f %f %f", &wx, &wy, &wz) == 3) {
 					player.x = wx, player.feet = wy + 0.3f, player.z = wz, player.vy = 0.0f, airborne = 0;
+					NavRef on;
+					float np[3];
+					if (strstr(act.arg, "nav") && navmesh_nearest(wx, wy, wz, 4.0f, &on, np)) // ("warp x y z nav": onto the floor nearest)
+						player.x = np[0], player.feet = np[1], player.z = np[2];
+				}
 			} else if (act.kind == AT_PULL) { // ("pull": the lever or chain nearest you)
 				const float at[3] = {player.x, player.feet, player.z};
 				game_log("autotest: pull %s", activators_pull_near(at, 8.0f) ? "a lever" : "- none near");
@@ -4146,6 +4557,15 @@ int main(void) {
 					}
 					loot_close();
 				}
+			} else if (act.kind == AT_KILLMOVE) { // ("killmove": the foe before you, near, brought down by a killmove)
+				const float yr = yaw * (float)M_PI / 180.0f;
+				const float look[3] = {sinf(yr), 0.0f, -cosf(yr)}, eye[3] = {player.x, player.feet + EYE_HEIGHT, player.z};
+				const float feet_now[3] = {player.x, player.feet, player.z};
+				int wk = -1;
+				const int w = equip_weapon(&wk);
+				if (w < 0)
+					wk = -1;
+				game_log("autotest: killmove -> %d", killmove_on_swing(wk, 1e6f, eye, look, 6.0f, feet_now, yaw));
 			} else if (act.kind == AT_SLAY) { // ("slay": the foes about you struck down - a test past a fight)
 				const float at[3] = {player.x, player.feet, player.z};
 				const float r = atof(act.arg); // ("slay 200": that far round)
@@ -4371,8 +4791,80 @@ int main(void) {
 				lighting_set_hours((float)atof(act.arg));
 			} else if (act.kind == AT_LOOTLIST) { // ("lootlist": every container and loose thing here, by name)
 				loot_list();
+				activators_list();
+				furniture_list();
+			} else if (act.kind == AT_CARRIAGE) { // ("carriage 2": the nearest driver's offer logged, its third taken)
+				int best = -1;
+				float best_d = 30.0f, at[3];
+				for (int i = 0; i < actors_count(); i++)
+					if (carriage_is_driver(i) && actors_shown(i, at) && hypotf(at[0] - player.x, at[2] - player.z) < best_d)
+						best = i, best_d = hypotf(at[0] - player.x, at[2] - player.z);
+				const char *opts[9];
+				const int n = best >= 0 ? carriage_topics(best, opts, 9) : 0;
+				game_log("autotest: carriage driver %s %.1f m off, %d rides", best >= 0 ? actors_id(best) : "- none near", best_d, n);
+				for (int k = 0; k < n; k++)
+					game_log("autotest:   %d %s", k, opts[k]);
+				if (n)
+					carriage_say(best, atoi(act.arg));
+			} else if (act.kind == AT_SAVE) { // ("save": a new save of the game as it stands - a test's to load again)
+				SaveGame g;
+				fill_save(&g, &player, yaw, pitch, &vitals);
+				game_log("autotest: save %s", write_game(&g, SAVE_NEW) ? "written" : "FAILED");
+			} else if (act.kind == AT_GOVERNOR) { // ("governor off")
+				test_no_govern = !strcmp(act.arg, "off"), govern_step = 0;
+			} else if (act.kind == AT_NATIVE) { // ("native off": every pass through vitaGL; "native on": the native passes)
+				test_no_native = !strcmp(act.arg, "off");
+				game_log("autotest: native drawing %s", test_no_native ? "off" : "on");
+			} else if (act.kind == AT_WORLD) { // ("world main": the world's turn on the main core, as before; "world core": on the second)
+				test_world_main = !strcmp(act.arg, "main");
+				mainthread_set_parallel(!test_world_main);
+				game_log("autotest: the world's turn on the %s core", test_world_main ? "main" : "second");
 			} else if (act.kind == AT_HUD) { // ("hud off" / "hud on")
-				test_no_hud = !strcmp(act.arg, "off");
+				test_no_hud = !strcmp(act.arg, "off") || !strcmp(act.arg, "portrait") || !strcmp(act.arg, "first") ||
+				              !strcmp(act.arg, "fxoff") || !strcmp(act.arg, "fxon") || !strcmp(act.arg, "cpuskin") ||
+				              !strcmp(act.arg, "gpuskin");
+				test_portrait = !strcmp(act.arg, "portrait") ? 1 : !strncmp(act.arg, "item ", 5) ? 2 : 0;
+				if (!strcmp(act.arg, "probe"))
+					test_probe = 1;
+				if (!strcmp(act.arg, "fxoff") || !strcmp(act.arg, "fxon")) // ("hud fxoff": Skyrim's effect models off)
+					fxm_disable(!strcmp(act.arg, "fxoff"));
+				if (!strcmp(act.arg, "cpuskin") || !strcmp(act.arg, "gpuskin"))
+					actors_test_cpu_skin(!strcmp(act.arg, "cpuskin"));
+				if (!strcmp(act.arg, "first") || !strcmp(act.arg, "third")) // ("hud first": seen from your own eyes)
+					test_first = !strcmp(act.arg, "first"), actors_first_log();
+				if (!strncmp(act.arg, "fx ", 3)) { // ("hud fx magic_summontargetfx [mIdle]": an effect 3 m before you, facing you)
+					char key[64] = "", seq[32] = "";
+					float rate = 1.0f;
+					sscanf(act.arg + 3, "%63s %31s %f", key, seq, &rate);
+					if (!strcmp(seq, "-"))
+						seq[0] = 0;
+					const float yr = yaw * (float)M_PI / 180.0f, at[3] = {player.x + sinf(yr) * 3.0f, player.feet, player.z - cosf(yr) * 3.0f};
+					float an[12];
+					fxm_anchor_yaw(an, at, yaw + 180.0f, 1.0f);
+					const int e = fxm_effect(key), h = fxm_play(e, seq[0] ? seq : NULL, an, 1.0f, 0);
+					fxm_set_rate(h, rate);
+					game_log("autotest: fx at %.2f %.2f %.2f (feet)", at[0], at[1], at[2]);
+					fxm_debug(rate < 1.0f ? 520 : 0);
+					game_log("autotest: fx %s %s -> effect %d, handle %d", key, seq, e, h);
+					test_no_hud = 1;
+				}
+				if (!strncmp(act.arg, "loading", 7)) { // ("hud loading": a new loading screen held up; "hud on" lets it go)
+					ui_loading(NULL, 0.0f);
+					test_loading_n++;
+				} else if (test_loading_n)
+					test_loading_n = 0, ui_loading(NULL, 0.0f);
+				if (test_portrait == 2) { // ("hud item Iron Sword": that item alone, close, as the inventory's close look)
+					const int it = items_find_name(act.arg + 5);
+					test_no_hud = 1;
+					preview_inspect(1);
+					preview_turn(1.35f, 0.0f); // (from the side, a little toward you)
+					preview_set(it >= 0 ? items_model(it) : -1);
+					game_log("autotest: item '%s' -> %d", act.arg + 5, it);
+				}
+			} else if (act.kind == AT_DRAWLIST) { // ("drawlist": the next frame's world batches to a file, for tools/gxmtest)
+				const DumpView dv = {{player.x, player.feet, player.z}, yaw, pitch, view_fov * zoom_fov, (float)SCREEN_W / SCREEN_H,
+				                     third_person ? THIRD_PERSON_NEAR_M : NEAR_CLIP_M, far_clip, fog_end};
+				objects_dump_drawlist(&dv); // (the camera's position: the frame's own, objects_draw's)
 			} else if (act.kind == AT_MEASURE) { // ("measure": Options' Measure, here)
 				test_measure = 1;
 			} else if (act.kind == AT_DEBUG) { // ("debug": Debug controls on - no longer in Options)
@@ -4385,8 +4877,10 @@ int main(void) {
 				if (it >= 0 && items_scroll(it)) { // (a scroll: into the right hand, readied)
 					magic_set_scroll(HAND_RIGHT, it), magic_set_readied(1);
 					game_log("autotest: equip '%s' -> scroll in hand", act.arg);
-				} else
+				} else {
 					game_log("autotest: equip '%s' -> %d", act.arg, it >= 0 && !equip_worn(it) ? equip_toggle(it) : -1);
+					magic_set_readied(1); // (a test's weapon: drawn, as R would)
+				}
 			} else if (act.kind == AT_UNEQUIP) { // ("unequip Iron War Axe": out of your hands, into your pack; "unequip": what's in them)
 				int wk;
 				const int it = act.arg[0] ? items_find_name(act.arg) : equip_weapon(&wk);
@@ -4531,6 +5025,25 @@ int main(void) {
 		}
 		perf_lap("quests_dialogue");
 		ui_fade(fmaxf(fade, opening.fade));
+		if (save_place.on && (interior_current() != save_place.inside || worlds_current() != save_place.world ||
+		                      hypotf(player.x - save_place.x, player.z - save_place.z) > SAVE_PLACE_M))
+			save_place.on = 0, interior_set_place(NULL);
+		if (test_probe && transition == 0) { // (inside something: a walkable top between your knees and your head)
+			static int was_in;
+			static float in_s;
+			const float top[3] = {player.x, player.feet + 1.7f, player.z}, knee[3] = {player.x, player.feet + 0.65f, player.z};
+			const float t = collision_ray_ground(top, knee);
+			in_s = t < 1.0f ? in_s + frame_s : 0.0f;
+			const int in = in_s > 0.4f; // (held: not a step down a ledge)
+			if (in != was_in)
+				game_log("probe: %s at %.1f %.1f %.1f (a top %.2f m over the feet)", in ? "INSIDE" : "out", player.x, player.feet, player.z,
+				         in ? 1.7f - 1.05f * t : 0.0f);
+			was_in = in;
+		}
+		if (test_loading_n > 0) { // (a test's "hud loading N": the loading screen held up, the Nth pick's)
+			static float held_t;
+			ui_fade(1.0f), ui_loading("Whiterun", held_t += frame_s);
+		}
 		ui_opening_card(stage == STAGE_PLAY && intro_active() ? opening.card : 0, opening.title);
 		if (!paused && stage == STAGE_PLAY) { // (the quests: where you are, a dragon's soul taken)
 			const float feet_q[3] = {player.x, player.feet, player.z};
@@ -4600,6 +5113,7 @@ int main(void) {
 				if (days > 0)
 					lighting_advance_hours(days * 24.0f);
 				face = face * 180.0f / (float)M_PI;
+				actors_player_unseat(); // (asleep in the cell's bed: not still in it, its height, over Whiterun - a tester fell)
 				interior_go(place, at, face);
 				player.x = at[0], player.z = at[2], player.feet = at[1] + 0.3f, player.vy = 0.0f;
 				yaw = face, pitch = 0.0f;
@@ -4613,6 +5127,7 @@ int main(void) {
 				float ground; // (Skyrim's marker under the hill's skin here: onto the ground)
 				if (place < 0 && terrain_height_at(player.x, player.z, &ground) && ground > player.feet)
 					player.feet = ground + 0.3f;
+				jail_land_s = JAIL_LAND_S; // (and down onto the floor once it's there - see jail_land_s)
 				game_log("crime: %s at %.1f %.1f %.1f (place %d)", days ? "out of jail" : "in the cell", player.x, player.feet,
 				         player.z, place);
 				fade = 1.0f, transition = 3, settle_s = 0.0f, settle_good = 0, airborne = 0, travel_landing = 2;
@@ -4629,6 +5144,8 @@ int main(void) {
 					quests_say(dialogue_with, choice);
 				else if (choice == dialogue_topics && dialogue_vendor >= 0)
 					menu_open_barter(dialogue_vendor, talk_name(dialogue_with));
+				else if (choice >= dialogue_carriage)
+					carriage_say(dialogue_with, choice - dialogue_carriage);
 				else if (choice >= dialogue_ride)
 					riding_say(dialogue_with, choice - dialogue_ride);
 				else if (choice >= dialogue_service)
@@ -4759,8 +5276,35 @@ int main(void) {
 					if (have && n >= 2) {
 						for (int k = 0; k < n; k++)
 							pts[k * 3 + 1] += k ? 0.7f : 1.1f; // (low, at the knees to the waist: from the hands)
-						spellfx_guide_launch(pts, n);
-						game_log("magic: the way shown, %d points, to %.0f %.0f", n, pts[(n - 1) * 3], pts[(n - 1) * 3 + 2]);
+						// The navmesh's way is its corners only, and the wisps fly straight between them: over a
+						// rise between two corners that line ran under the ground (beta-4: "the lighted path is
+						// underground"). Each leg in steps of a few metres, outdoors each lifted over the land.
+						static float dense[160 * 3];
+						float total = 0.0f;
+						for (int k = 1; k < n; k++)
+							total += hypotf(pts[k * 3] - pts[k * 3 - 3], pts[k * 3 + 2] - pts[k * 3 - 1]);
+						const float step = fmaxf(2.5f, total / 150.0f);
+						int dn = 0;
+						memcpy(dense, pts, 3 * sizeof(float)), dn = 1;
+						for (int k = 1; k < n && dn < 160; k++) {
+							const float *a = &pts[(k - 1) * 3], *b = &pts[k * 3];
+							const int parts = (int)fmaxf(1.0f, ceilf(hypotf(b[0] - a[0], b[2] - a[2]) / step));
+							for (int j = 1; j <= parts && dn < 160; j++, dn++) {
+								float *q = &dense[dn * 3];
+								const float t = (float)j / parts;
+								q[0] = a[0] + (b[0] - a[0]) * t, q[1] = a[1] + (b[1] - a[1]) * t, q[2] = a[2] + (b[2] - a[2]) * t;
+								float ground;
+								if (interior_current() < 0 && terrain_height_at(q[0], q[2], &ground) && q[1] < ground + 0.6f)
+									q[1] = ground + 0.6f;
+							}
+						}
+						memcpy(pts, dense, (size_t)(dn < 64 ? dn : 64) * 3 * sizeof(float));
+						n = dn;
+						spellfx_guide_launch(dense, dn);
+						float aim[2] = {0, 0};
+						const int aimed = quests_marker(aim);
+						game_log("magic: the way shown, %d points, to %.0f %.0f (bound for %s%.0f %.0f)", n, dense[(n - 1) * 3],
+						         dense[(n - 1) * 3 + 2], aimed ? "" : "nothing: ", aim[0], aim[1]);
 					}
 				}
 			}
@@ -4859,20 +5403,22 @@ int main(void) {
 		perf_lap("pose");
 		perf_begin(PERF_POSE);
 		// (the race menu: the body turned to the camera, whatever's in its hands - a spell ready turned its back)
-		actors_player_face_camera(stage == STAGE_RACE, race_turn);
+		actors_player_face_camera(stage == STAGE_RACE || portrait == 1, portrait == 1 ? menu_portrait_turn() + race_turn : race_turn);
 		riding_update(dt, (const float[3]){player.x, player.feet, player.z}, actors_player_heading_deg(), hypotf(pvx, pvz),
 		              interior_current() >= 0 ? interior_current() : worlds_current() > 0 ? -2 : -1);
 		if (killmove_left > 0.0f) { // (a killmove: its clip through, then yours again)
 			killmove_t += dt;
 			if ((killmove_left -= dt) <= 0.0f || (killmove_victim >= 0 && creatures_killmove_done(killmove_victim))) {
+				game_log("killmove: done after %.1f s", killmove_t);
 				killmove_left = 0.0f, killmove_victim = -1;
 				actors_player_scene(NULL, 0.0f);
 			} else {
 				actors_player_scene(killmove_clip, killmove_t);
 			}
 		}
-		actors_player_update(player.x, player.feet + step_offset, player.z, yaw, pvx, pvz, player.vy, player.grounded || noclip, player.swimming, sneaking,
-		                     stage == STAGE_RACE ? frame_s : dt, // (the race menu: the character breathes)
+		actors_player_update(player.x, player.feet + step_offset + riding_saddle_m(), player.z, yaw, pvx, pvz, player.vy, player.grounded || noclip, player.swimming && portrait != 1,
+		                     sneaking && portrait != 1, // (the pause menu's still: you standing)
+		                     stage == STAGE_RACE || portrait == 1 ? frame_s : dt, // (the race menu, the still: the character breathes)
 		                     third_person && !player_hidden && !beast_active()); // (the beast's body drawn for yours)
 		beast_update(dt, (const float[3]){player.x, player.feet + step_offset, player.z}, actors_player_heading_deg(), hypotf(pvx, pvz),
 		             interior_current(), &vitals); // (its time up: you again)
@@ -4883,6 +5429,8 @@ int main(void) {
 		// next frame's body)
 		if (opening.eye_set) // (riding the cart, kneeling at the block: where the head is)
 			cam_x = opening.eye[0], cam_y = opening.eye[1], cam_z = opening.eye[2];
+		if (portrait == 1)
+			pitch = 0.0f; // (the still: level, at your middle)
 		float view_x = cam_x, view_y = cam_y, view_z = cam_z;
 		if (third_person) {
 			const float yr = yaw * (float)M_PI / 180.0f, pr = pitch * (float)M_PI / 180.0f;
@@ -4896,15 +5444,15 @@ int main(void) {
 			// hips on the Body tab; eased from one to the next
 			static float frame_d = -1.0f, frame_y = RACE_FRAME_CLOSE_Y;
 			float head_bone[3];
-			if (stage == STAGE_RACE && actors_player_eye(head_bone)) {
-				const int close = racemenu_close_on_face() || test_face_zoom, body = !close && racemenu_portrait();
-				const float want_d = close ? RACE_FRAME_CLOSE_M : body ? RACE_FRAME_BODY_M : RACE_FRAME_RACE_M;
-				const float want_y = close ? RACE_FRAME_CLOSE_Y : body ? RACE_FRAME_BODY_Y : RACE_FRAME_RACE_Y;
+			if ((stage == STAGE_RACE || portrait == 1) && actors_player_eye(head_bone)) {
+				const int close = portrait != 1 && (racemenu_close_on_face() || test_face_zoom), body = portrait == 1 || (!close && racemenu_portrait());
+				const float want_d = portrait == 1 ? 5.6f : close ? RACE_FRAME_CLOSE_M : body ? RACE_FRAME_BODY_M : RACE_FRAME_RACE_M;
+				const float want_y = portrait == 1 ? 0.15f : close ? RACE_FRAME_CLOSE_Y : body ? RACE_FRAME_BODY_Y : RACE_FRAME_RACE_Y;
 				const float ease = frame_d < 0.0f ? 1.0f : fminf(1.0f, frame_s * 5.0f);
 				frame_d = frame_d < 0.0f ? want_d : frame_d + (want_d - frame_d) * ease;
 				frame_y += (want_y - frame_y) * ease;
 				const float tv = tanf(view_fov * 0.5f * (float)M_PI / 180.0f), th = tv * (float)SCREEN_W / (float)SCREEN_H;
-				const float side = (RACE_FRAME_X - 0.5f) * 2.0f * th * frame_d, up = (0.5f - frame_y) * 2.0f * tv * frame_d;
+				const float side = ((portrait == 1 ? 0.5f : RACE_FRAME_X) - 0.5f) * 2.0f * th * frame_d, up = (0.5f - frame_y) * 2.0f * tv * frame_d;
 				const float ux = -sinf(yr) * sinf(pr), uy = cosf(pr), uz = cosf(yr) * sinf(pr); // (the view's up)
 				cam_x = head_bone[0], cam_y = head_bone[1], cam_z = head_bone[2];
 				dist = frame_d, drop = 0.0f;
@@ -4922,8 +5470,8 @@ int main(void) {
 			const float rx = cosf(yr) * THIRD_PERSON_BODY_M, rz = sinf(yr) * THIRD_PERSON_BODY_M;
 			const float offsets[4][3] = {{rx, 0, rz}, {-rx, 0, -rz}, {0, THIRD_PERSON_BODY_M, 0},
 			                             {0, -THIRD_PERSON_BODY_M, 0}};
-			float centre = collision_ray(head, want), side = 1.0f;
-			for (int k = 0; k < 4; k++) {
+			float centre = portrait == 1 ? 1.0f : collision_ray(head, want), side = 1.0f; // (the still: nothing else is drawn)
+			for (int k = 0; k < 4 && portrait != 1; k++) {
 				const float to[3] = {want[0] + offsets[k][0], want[1] + offsets[k][1], want[2] + offsets[k][2]};
 				side = fminf(side, collision_ray(head, to));
 			}
@@ -4937,6 +5485,8 @@ int main(void) {
 			// glide in. Back out gently. (Snapping every way made the view jump about, and
 			// flash, walking past buildings and walls.)
 			static float cam_reach = 1.0f;
+			if (portrait == 1)
+				cam_reach = 1.0f;
 			float target = fminf(centre, side);
 			if (centre < cam_reach)
 				cam_reach = centre;
@@ -4952,8 +5502,21 @@ int main(void) {
 				view_z = head[2] + (want[2] - head[2]) * t;
 			}
 			float ground;
-			if (!indoors && terrain_height_at(view_x, view_z, &ground) && view_y < ground + 0.4f)
+			if (!indoors && portrait != 1 && terrain_height_at(view_x, view_z, &ground) && view_y < ground + 0.4f) {
 				view_y = ground + 0.4f; // (not under the hill behind you)
+				// (... and lifted, not into a rock over the path: the lift checked as the line was - a tester's
+				//  climb by a rock face put the view inside it)
+				const float lifted[3] = {view_x, view_y, view_z};
+				const float lt = collision_ray(head, lifted);
+				if (lt < 1.0f) {
+					const float ld = sqrtf((view_x - head[0]) * (view_x - head[0]) + (view_y - head[1]) * (view_y - head[1]) +
+					                       (view_z - head[2]) * (view_z - head[2]));
+					const float k = fmaxf(0.0f, lt - THIRD_PERSON_WALL_GAP_M / fmaxf(ld, 0.01f));
+					view_x = head[0] + (view_x - head[0]) * k;
+					view_y = head[1] + (view_y - head[1]) * k;
+					view_z = head[2] + (view_z - head[2]) * k;
+				}
+			}
 			if (player.swimming && player.feet >= player.water - SWIM_DEPTH - 0.05f && view_y < player.water + 0.3f)
 				view_y = player.water + 0.3f; // (nor under the water you're swimming at the top of)
 		}
@@ -5016,12 +5579,33 @@ int main(void) {
 			}
 			// (the palms as last drawn; before the hands have been drawn, the estimate)
 			float palms[2][3];
+			// (the palms were drawn last frame, from last frame's camera: carried into this one's - moving or turning, the
+			// spell in the hand trailed a frame behind it, out of the hand while strafing, the user's Dec 19 shot)
+			static float was_eye[3], was_fwd[3], was_rgt[3];
+			static int was_set;
+			const float up[3] = {rgt[1] * fwd[2] - rgt[2] * fwd[1], rgt[2] * fwd[0] - rgt[0] * fwd[2], rgt[0] * fwd[1] - rgt[1] * fwd[0]};
 			if (!actors_player_palms(palms))
 				for (int h = 0; h < 2; h++)
 					memcpy(palms[h], hand, sizeof(hand));
+			else if (was_set) {
+				const float was_up[3] = {was_rgt[1] * was_fwd[2] - was_rgt[2] * was_fwd[1],
+				                         was_rgt[2] * was_fwd[0] - was_rgt[0] * was_fwd[2],
+				                         was_rgt[0] * was_fwd[1] - was_rgt[1] * was_fwd[0]};
+				for (int h = 0; h < 2; h++) {
+					const float d[3] = {palms[h][0] - was_eye[0], palms[h][1] - was_eye[1], palms[h][2] - was_eye[2]};
+					const float lx = d[0] * was_rgt[0] + d[1] * was_rgt[1] + d[2] * was_rgt[2];
+					const float ly = d[0] * was_up[0] + d[1] * was_up[1] + d[2] * was_up[2];
+					const float lz = d[0] * was_fwd[0] + d[1] * was_fwd[1] + d[2] * was_fwd[2];
+					for (int k = 0; k < 3; k++)
+						palms[h][k] = eye[k] + rgt[k] * lx + up[k] * ly + fwd[k] * lz;
+				}
+			}
+			memcpy(was_eye, eye, sizeof(eye)), memcpy(was_fwd, fwd, sizeof(fwd)), memcpy(was_rgt, rgt, sizeof(rgt));
+			was_set = 1;
 			MagicFx mfx;
 			const float candle_before = magic_candle_left();
 			magic_update(dt, cast_pressed, cast_held, &vitals, eye, palms, fwd, yaw, &mfx);
+			creatures_player_casting(magic_destruction_aimed());
 			{
 				float flesh_left;
 				const int flesh = magic_flesh(&flesh_left);
@@ -5201,7 +5785,16 @@ int main(void) {
 			spellfx_set_view(yaw, pitch);
 			perf_end(PERF_GAME);
 			perf_begin(PERF_FX);
+			{ // (enchanted blades drawn: their shaders' particles)
+				float blade[2][2][3];
+				unsigned glow[2];
+				int element[2], first;
+				const int on = actors_player_blades(blade, glow, element, &first);
+				spellfx_blades(on ? (const float(*)[2][3])blade : NULL, glow, element, first);
+			}
 			spellfx_update(dt, clock_s, &mfx, palms, third_person, feet);
+			bodyart_update(dt); // (spells' art on bodies: moved with them, on through its sequences)
+			fxm_update(dt);
 			perf_end(PERF_FX);
 			perf_begin(PERF_GAME);
 			// A spell's light outshines the torch: Flames from the stream's middle, Healing
@@ -5239,7 +5832,11 @@ int main(void) {
 		float surface = view_has_river && view_has_lake ? fmaxf(view_river, view_lake) : view_has_river ? view_river : view_lake;
 		atmosphere_set_underwater((view_has_river || view_has_lake) && view_y < surface);
 		float fog_rgb[3];
-		if (atmosphere_underwater_fog(fog_rgb)) { // no sky: the fog colour behind everything
+		if (portrait) { // (the menus' backdrop: dark, warmer in the middle - under you or the item drawn over it)
+			glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+			glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+			ui_draw_backdrop(portrait);
+		} else if (atmosphere_underwater_fog(fog_rgb)) { // no sky: the fog colour behind everything
 			glClearColor(fog_rgb[0], fog_rgb[1], fog_rgb[2], 1.0f);
 			glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 		} else if (interior_fog(fog_rgb)) {
@@ -5254,6 +5851,34 @@ int main(void) {
 			atmosphere_set_view_roll(intro_active() ? opening.roll : 0.0f);
 			if (!ms_skip(MS_NO_SKY))
 				atmosphere_draw_sky(yaw, pitch, view_fov * zoom_fov, (float)SCREEN_W / SCREEN_H);
+			if (!ms_skip(MS_NO_OBJECTS) && !ms_skip(MS_NO_SKY)) { // The far skyline: Skyrim's coarsest distant blocks past the
+				// fog - its mountains, the Throat of the World, something to head for (a player's wish) - with a far projection
+				// of their own and a thin haze; the depth then cleared, the world drawn over them as before
+				glMatrixMode(GL_PROJECTION);
+				glLoadIdentity();
+				gluPerspective(view_fov * zoom_fov, (double)SCREEN_W / SCREEN_H, FAR_SKY_NEAR_M, FAR_SKY_M);
+				glMatrixMode(GL_MODELVIEW);
+				glLoadIdentity();
+				if (intro_active() && opening.roll != 0.0f)
+					glRotatef(opening.roll, 0.0f, 0.0f, 1.0f);
+				glRotatef(-pitch, 1.0f, 0.0f, 0.0f);
+				glRotatef(yaw, 0.0f, 1.0f, 0.0f);
+				glTranslatef(-view_x, -view_y, -view_z);
+				// (its haze already FAR_SKY_HAZE where the world's fog ends, full at the far end: pale land and peaks in the
+				// haze, as the houses fade - dark peaks hanging over the white fog were a tester's "floating chunks")
+				atmosphere_set_edge_range((fog_end - FAR_SKY_HAZE * FAR_SKY_M) / (1.0f - FAR_SKY_HAZE), FAR_SKY_M);
+				objects_draw_far(view_x, view_z, fog_end);
+				glClear(GL_DEPTH_BUFFER_BIT);
+			}
+			// The world's own haze: with the far skyline behind it, the world ends at the skyline's haze (FAR_SKY_HAZE),
+			// so the two meet - fogged to the full haze colour, its last hills and mountain pieces were flat grey shapes
+			// against the paler, textured skyline (a tester's "floating chunks"); without the skyline, the full fade
+			if (objects_far_on() && !ms_skip(MS_NO_OBJECTS) && !ms_skip(MS_NO_SKY)) {
+				const float fade = fminf(90.0f, fog_end * 0.25f);
+				atmosphere_set_edge_range(fog_end - fade, fog_end - fade + fade / FAR_SKY_HAZE);
+			} else {
+				atmosphere_set_edge(fog_end);
+			}
 		}
 
 		glMatrixMode(GL_PROJECTION);
@@ -5280,14 +5905,47 @@ int main(void) {
 		float half_fov_x = atanf(tanf(view_fov * zoom_fov * 0.5f * (float)M_PI / 180.0f) * SCREEN_W / SCREEN_H) * 180.0f / (float)M_PI;
 		terrain_set_view(view_x, view_z, yaw, half_fov_x + 10.0f);
 		perf_lap("w_prepare");
-		if (!ms_skip(MS_NO_PEOPLE))
-			actors_prepare(view_x, view_z); // (posed on another core while the world draws)
+		if (world_turn_due) { // (the world's turn: on the second core while the land and buildings are drawn)
+			world_turn_due = 0;
+			world_job_start(world_turn_run, &world_turn);
+		}
 		perf_lap("w_terrain");
 		if (!indoors && !ms_skip(MS_NO_TERRAIN))
 			terrain_draw(view_x, view_z);
 		perf_lap("w_objects");
+		objects_measure_skip(ms_skip(MS_NO_CUTOUT) ? 1 : ms_skip(MS_NO_DISTANT) ? 2 : ms_skip(MS_BARE_CORNERS) ? 3
+		                     : ms_skip(MS_NO_DITHER) ? 4 : 0);
+#ifdef OPENSKY_NATIVE
+		skygl_option(SKYGL_OPT_ONE_STREAM, !ms_skip(MS_ONE_STREAM)); // (both on since the Dec 16 Measure: -14, -9 ms)
+		skygl_option(SKYGL_OPT_DEPTH_VRAM, !ms_skip(MS_DEPTH_VRAM));
+		skygl_option(SKYGL_OPT_TEX_SMALLER, ms_skip(MS_TEX_SMALLER));
+		skygl_option(SKYGL_OPT_NO_MIP_BLEND, ms_skip(MS_NO_MIP_BLEND));
+#endif
+		gxn_set_enabled(!test_no_native); // (the lean shaders: on unless a test turns them off)
 		if (!ms_skip(MS_NO_OBJECTS))
 			objects_draw(view_x, view_y, view_z);
+		perf_lap(NULL);
+		perf_end(PERF_WORLD);
+		perf_begin(PERF_AI);
+		world_job_wait(); // (the world's turn done: what it handed over done meanwhile)
+		perf_end(PERF_AI);
+		perf_begin(PERF_WORLD);
+		perf_lap("w_prepare");
+		if (!ms_skip(MS_NO_PEOPLE)) {
+			actors_lift_onto_floors(player.x, player.z);
+			actors_prepare(view_x, view_z); // (posed on another core while the doors, loot and fish are drawn)
+		}
+		perf_lap("w_doors");
+		if (!ms_skip(MS_NO_CARTS))
+			doors_draw(view_x, view_z);
+		if (!ms_skip(MS_NO_OBJECTS))
+			grass_draw(view_x, view_z);
+		perf_lap("w_rest");
+		if (!ms_skip(MS_NO_OBJECTS))
+			loot_draw(view_x, view_z);
+		perf_lap("w_fish");
+		if (!indoors && !ms_skip(MS_NO_WATER))
+			fish_draw(view_x, view_z, clock_s);
 		perf_lap(NULL);
 		perf_end(PERF_WORLD);
 		perf_begin(PERF_ACTORS);
@@ -5296,9 +5954,6 @@ int main(void) {
 		wordfx_draw(); // (a Word of Power on the floor: its glowing letters)
 		perf_end(PERF_ACTORS);
 		perf_begin(PERF_WORLD);
-		perf_lap("w_doors");
-		if (!ms_skip(MS_NO_CARTS))
-			doors_draw(view_x, view_z);
 		perf_lap("w_rest");
 		projectiles_draw();
 		if (third_person) { // (the arrow on the string: from the drawing hand past the bow)
@@ -5306,11 +5961,6 @@ int main(void) {
 			if (bow_nocked >= 0 && actors_player_palms(palms))
 				projectiles_draw_nocked(items_flight(bow_nocked, &speed, &gravity), palms[HAND_RIGHT], palms[HAND_LEFT]);
 		}
-		if (!ms_skip(MS_NO_OBJECTS))
-			loot_draw(view_x, view_z);
-		perf_lap("w_fish");
-		if (!indoors && !ms_skip(MS_NO_WATER))
-			fish_draw(view_x, view_z, clock_s);
 		perf_lap("w_water");
 		if (!indoors && !ms_skip(MS_NO_WATER))
 			terrain_draw_water();
@@ -5322,11 +5972,53 @@ int main(void) {
 		if (!ms_skip(MS_NO_FX)) {
 			objects_draw_fx(view_x, view_z, yaw, clock_s);
 			spellfx_draw_world(yaw, pitch);
+			const float cam_at[3] = {view_x, view_y, view_z};
+			fxm_draw_world(cam_at, yaw, pitch);
 		}
-		{ // (mages' fire bolts in flight)
+		if (show_fx && (portrait != 2 || !menu_showcase())) // (the menu closed, or on a shout: its art gone)
+			fxm_kill(show_fx), show_fx = 0, show_spell = -1;
+		if (portrait == 2) { // (the Magic menu's showcase: the chosen spell's light, large, right of the list)
+			const int look = menu_showcase();
+			if (look) {
+				const float yr = yaw * (float)M_PI / 180.0f, pr = pitch * (float)M_PI / 180.0f, d = 2.4f;
+				const float tv = tanf(view_fov * zoom_fov * 0.5f * (float)M_PI / 180.0f), th = tv * (float)SCREEN_W / SCREEN_H;
+				const float f[3] = {sinf(yr) * cosf(pr), sinf(pr), -cosf(yr) * cosf(pr)}, r[3] = {cosf(yr), 0.0f, sinf(yr)};
+				const float u[3] = {-sinf(yr) * sinf(pr), cosf(pr), cosf(yr) * sinf(pr)};
+				const float side = 0.54f * th * d, up = 0.28f * tv * d;
+				const float at[3] = {view_x + f[0] * d + r[0] * side + u[0] * up, view_y + f[1] * d + r[1] * side + u[1] * up,
+				                     view_z + f[2] * d + r[2] * side + u[2] * up};
+				// (a spell with its own casting art, Skyrim's: that, in its hand's charged loop, large - else our light)
+				const int sp = menu_showcase_spell();
+				const FxmSpellArt *art = sp >= 0 ? fxm_spell_art(magic_key(sp)) : NULL;
+				const int cast = art ? art->cast : -1;
+				float an[12];
+				fxm_anchor_dir(an, at, (const float[3]){-f[0], 0.0f, -f[2]}, 4.5f); // (toward you)
+				if (cast >= 0 && (sp != show_spell || !fxm_alive(show_fx))) {
+					fxm_kill(show_fx);
+					const char *seq = fxm_has_seq(cast, "mReady") ? "mReady" : fxm_has_seq(cast, "mCharge") ? "mCharge" : NULL;
+					show_fx = fxm_play(cast, seq, an, 4.5f, FXM_SHOWCASE), show_spell = sp;
+				} else if (cast < 0 && show_fx) {
+					fxm_kill(show_fx), show_fx = 0, show_spell = -1;
+				}
+				if (show_fx && fxm_alive(show_fx)) {
+					fxm_move(show_fx, an);
+					fxm_update_showcase(frame_s);
+					const float cam_at[3] = {view_x, view_y, view_z};
+					fxm_draw_showcase(cam_at, yaw, pitch);
+				} else {
+					static ObjectsSprite show[24];
+					const int n = spellfx_showcase(show, 24, at, look, clock_s);
+					if (n)
+						objects_draw_sprites(show, n, yaw, pitch);
+				}
+			}
+		}
+		{ // (mages' fire bolts in flight; the sun's rays)
 			static ObjectsSprite bolts[64];
 			int nb = projectiles_sprites(bolts, 32);
-			nb += traps_sprites(bolts + nb, 64 - nb);
+			nb += traps_sprites(bolts + nb, 64 - SUN_RAYS_MAX - nb);
+			if (!indoors && !ms_skip(MS_NO_FX))
+				nb += sun_rays(bolts + nb, view_x, view_y, view_z, yaw, pitch);
 			if (nb)
 				objects_draw_sprites(bolts, nb, yaw, pitch);
 		}
@@ -5351,6 +6043,10 @@ int main(void) {
 				loot_draw_moving_now();
 			}
 			spellfx_draw_hands(yaw, pitch); // (the spell in the hands: in front of them)
+			{
+				const float cam_at[3] = {view_x, view_y, view_z};
+				fxm_draw_hands(cam_at, yaw, pitch);
+			}
 			glMatrixMode(GL_PROJECTION);
 			glPopMatrix();
 			glMatrixMode(GL_MODELVIEW);
@@ -5359,21 +6055,6 @@ int main(void) {
 		perf_begin(PERF_POST);
 		lockpick_draw();
 		preview_draw(clock_s); // (the inventory's item)
-		{ // (the motion blur's turn this frame: the view's yaw and pitch moved, as shares of the screen - half a frame's
-		  // worth, a film camera's shutter; a jump of the view - a door, a load - none)
-			static float last_yaw, last_pitch;
-			float dyaw = yaw - last_yaw, dpitch = pitch - last_pitch;
-			while (dyaw > 180.0f)
-				dyaw -= 360.0f;
-			while (dyaw < -180.0f)
-				dyaw += 360.0f;
-			last_yaw = yaw, last_pitch = pitch;
-			const float vfov = view_fov * zoom_fov, hfov = vfov * (float)SCREEN_W / SCREEN_H;
-			float u = dyaw / hfov * 0.5f, v = dpitch / vfov * 0.5f;
-			if (fabsf(u) > 0.15f || fabsf(v) > 0.15f || transition || menu_is_open())
-				u = v = 0.0f;
-			post_camera_motion(u, -v);
-		}
 		post_end();
 		if (capture_pending) { // (a save's picture: the scene, before the menus are drawn over it)
 			capture_pending = 0;
@@ -5394,8 +6075,12 @@ int main(void) {
 			ui_notice(livearea_save() ? "This view is now the LiveArea picture" : "The LiveArea picture couldn't be written", 4.0f);
 			livearea_wait = -1;
 		}
-		if (!ms_skip(MS_NO_HUD) && !test_no_hud)
+		if (!ms_skip(MS_NO_HUD) && !test_no_hud) {
 			ui_draw();
+			float load_t;
+			if (ui_loading_shown(&load_t)) // (the loading screen's model: over the black the menus' layer drew)
+				loadscreen_draw(load_t, fminf(1.0f, load_t * 2.0f));
+		}
 		if (shot_name[0]) { // (the picture, as the screen shows it: a PPM on the card)
 			uint8_t *px = malloc(SCREEN_W * SCREEN_H * 4);
 			char path[128];
@@ -5428,12 +6113,16 @@ int main(void) {
 				const int ln = snprintf(laps_line, sizeof(laps_line), "laps:");
 				perf_laps_summary(laps_line + ln, sizeof(laps_line) - ln, (int)(frame - frame_at_log));
 				const int used = (int)strlen(laps_line);
-				objects_stats(laps_line + used, sizeof(laps_line) - used);
+				const int used2 = used + objects_stats(laps_line + used, sizeof(laps_line) - used);
+				if (used2 < (int)sizeof(laps_line) - 48)
+					snprintf(laps_line + used2, sizeof(laps_line) - used2, " | world turn %.1f ms on core %d", world_job_last_ms(),
+					         test_world_main ? 0 : 1);
 				frame_at_log = frame;
 				boot_log(laps_line);
 				logged = stream_now_us();
 			}
 		}
+		world_turn_flush(); // (a frame that never drew the world: its turn run now, before the next)
 		perf_begin(PERF_SWAP);
 		const unsigned long long swap_from = stream_now_us();
 		vglSwapBuffers(naming ? GL_TRUE : GL_FALSE); // (the keyboard: the system draws it over the frame)
@@ -5452,6 +6141,7 @@ int main(void) {
 			static unsigned long long shown;        //  the screen's refresh: Vita3K doesn't hold it)
 			const unsigned long long due = shown + FRAME_30_US;
 			unsigned long long now = stream_now_us();
+			lock_busy_s = shown && now > shown ? (now - shown) / 1e6f : 0.0f; // (its work: the reach governor's)
 			if (shown && now + 2500 < due)
 				sceKernelDelayThread((SceUInt)(due - now - 2500));
 			if (shown && stream_now_us() < due)

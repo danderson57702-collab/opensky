@@ -26,7 +26,7 @@
 #define NPC_GONE_M 4.4f      // ...and it closes again once nobody is within this
 #define NPC_CLOSE_AFTER_S 1.5f
 #define QUANT_M 8.0f         // part vertices are quantized within this of the door
-#define DRAW_RADIUS_M 60.0f
+#define DRAW_RADIUS_M 117.0f // (as far as the buildings they're in: objects.c MID_FADE_END - a hole in the wall otherwise)
 #define SKCO_VERSION 1
 
 typedef struct {
@@ -45,6 +45,7 @@ typedef struct {
 	float pivot[3], axis[3], angle, slide[3];
 	ObjectVertex *verts[8]; // per submesh, posed (rebuilt when the door moves)
 	uint8_t verts_ready[8]; // (a prop's: as modelled, built once)
+	unsigned vbo[8], ibo[8]; // (the posed vertices and the indices in GPU buffers: filled again only when it moves)
 } Part;
 
 typedef struct {
@@ -151,6 +152,16 @@ static struct {
 } kept[MAX_KEPT];
 static int kept_count;
 
+// GPU buffers to give back (on the main thread, when the doors are next drawn: clear may run elsewhere)
+#define MAX_LET_GO 4096
+static unsigned let_go_list[MAX_LET_GO];
+static int let_go_count;
+
+static void let_go(unsigned buf) {
+	if (buf && let_go_count < MAX_LET_GO)
+		let_go_list[let_go_count++] = buf;
+}
+
 static void clear(void) {
 	kept_count = 0;
 	for (int i = 0; i < door_count && kept_count < MAX_KEPT; i++)
@@ -162,8 +173,10 @@ static void clear(void) {
 		}
 	for (int i = 0; i < door_count; i++)
 		for (int p = 0; p < doors[i].part_count; p++)
-			for (int s = 0; s < 8; s++)
+			for (int s = 0; s < 8; s++) {
 				free(doors[i].parts[p].verts[s]);
+				let_go(doors[i].parts[p].vbo[s]), let_go(doors[i].parts[p].ibo[s]);
+			}
 	door_count = 0;
 	collision_set_dynamic(NULL, 0);
 }
@@ -478,8 +491,12 @@ static int draw_one(Door *d, int nd) {
 						o->a = src->col[3];
 					}
 					pt->verts_ready[s] = 1;
+					pt->vbo[s] = objects_buffer(pt->vbo[s], 0, out, (int)(sm->vertex_count * sizeof(ObjectVertex)));
 				}
+				if (!pt->ibo[s] && pt->vbo[s])
+					pt->ibo[s] = objects_buffer(0, 1, sm->indices, (int)(sm->index_count * sizeof(uint16_t)));
 				ObjectsDynamic *dr = &draws[nd++];
+				dr->vbo = pt->ibo[s] ? pt->vbo[s] : 0, dr->ibo = pt->ibo[s];
 				dr->vertices = out;
 				dr->vertex_count = (int)sm->vertex_count;
 				dr->indices = sm->indices;
@@ -497,6 +514,9 @@ static int draw_one(Door *d, int nd) {
 }
 
 void doors_draw(float cam_x, float cam_z) {
+	for (int i = 0; i < let_go_count; i++)
+		objects_buffer_free(let_go_list[i]);
+	let_go_count = 0;
 	int nd = 0;
 	for (int i = 0; i < door_count; i++)
 		if (!doors[i].gone && hypotf(doors[i].t[0] - cam_x, doors[i].t[2] - cam_z) <= DRAW_RADIUS_M)
@@ -554,22 +574,34 @@ int doors_prop(int model, const uint8_t tint[3]) {
 }
 
 void doors_prop_place(int prop, const float pos[3], float heading, float pitch) {
+	doors_prop_place_rolled(prop, pos, heading, pitch, 0.0f);
+}
+
+void doors_prop_place_rolled(int prop, const float pos[3], float heading, float pitch, float roll) {
 	if (prop < 0 || prop >= MAX_PROPS || !props[prop].part_count)
 		return;
 	Door *d = &props[prop];
 	memcpy(d->t, pos, sizeof(d->t));
 	// (turned about y by heading - a model's front is its -z, as the actors' - then tilted by
-	// pitch along it: the road's slope; posed again only when that changes)
+	// pitch along it: the road's slope; and rolled about its length by the road's camber, as the actors are;
+	// posed again only when that changes)
 	const float ch = cosf(heading), sh = sinf(heading), cp = cosf(pitch), sp = sinf(pitch);
-	const float m[9] = {ch, sh * sp, sh * cp, 0.0f, cp, -sp, -sh, ch * sp, ch * cp};
-	if (fabsf(m[0] - d->m[0]) + fabsf(m[2] - d->m[2]) + fabsf(m[5] - d->m[5]) > 0.002f)
+	const float hp[9] = {ch, sh * sp, sh * cp, 0.0f, cp, -sp, -sh, ch * sp, ch * cp};
+	const float cr = cosf(roll), sr = sinf(roll), r[9] = {cr, -sr, 0.0f, sr, cr, 0.0f, 0.0f, 0.0f, 1.0f};
+	float m[9];
+	for (int i = 0; i < 3; i++)
+		for (int j = 0; j < 3; j++)
+			m[i * 3 + j] = hp[i * 3] * r[j] + hp[i * 3 + 1] * r[3 + j] + hp[i * 3 + 2] * r[6 + j];
+	if (fabsf(m[0] - d->m[0]) + fabsf(m[1] - d->m[1]) + fabsf(m[2] - d->m[2]) + fabsf(m[5] - d->m[5]) > 0.002f)
 		memcpy(d->m, m, sizeof(m)), d->posed = 0;
 }
 
 void doors_prop_remove(int prop) {
 	if (prop < 0 || prop >= MAX_PROPS)
 		return;
-	for (int s = 0; s < 8; s++)
+	for (int s = 0; s < 8; s++) {
 		free(props[prop].parts[0].verts[s]);
+		let_go(props[prop].parts[0].vbo[s]), let_go(props[prop].parts[0].ibo[s]);
+	}
 	memset(&props[prop], 0, sizeof(props[prop]));
 }

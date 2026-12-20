@@ -14,8 +14,8 @@
 #define OVERLAY_DEPTH 0.002f
 #define FIT_RADIUS_M 0.62f  // the item is scaled to this...
 #define VIEW_DIST 3.4f      // ...this far in front of the camera...
-#define VIEW_X 1.05f        // ...this far to the right and up (the upper right of the screen)
-#define VIEW_Y 0.55f
+#define VIEW_X 1.0f         // ...this far to the right and up (right of the list, over the card: the A + B menus)
+#define VIEW_Y 0.30f
 #define BESIDE_X 1.62f      // beside a container's list (the menu's panel is in the middle)...
 #define BESIDE_Y 0.2f
 #define BESIDE_FIT 0.62f    // ...smaller, to fit the space
@@ -37,6 +37,8 @@ static float view_x = VIEW_X, view_y = VIEW_Y, view_k = 1.0f;
 #define INSPECT_DIST 2.7f
 static int inspecting;
 static float inspect_yaw, inspect_tilt;
+static int user_turned;           // (the right stick turned it: held as turned, no sway - till another item)
+static float user_yaw, user_tilt;
 
 void preview_inspect(int on) {
 	inspecting = on;
@@ -48,6 +50,14 @@ int preview_inspecting(void) {
 }
 
 void preview_turn(float yaw, float tilt) {
+	if (!inspecting) { // (in its place: the stick turns it round, tips it toward you and away)
+		if (!user_turned)
+			user_yaw = 0.0f, user_tilt = 0.25f;
+		user_turned = 1;
+		user_yaw += yaw;
+		user_tilt = fmaxf(-1.4f, fminf(1.4f, user_tilt + tilt));
+		return;
+	}
 	inspect_yaw += yaw;
 	inspect_tilt = fmaxf(-1.4f, fminf(1.4f, inspect_tilt + tilt));
 }
@@ -104,6 +114,8 @@ void preview_place(int beside_list) {
 }
 
 void preview_set(int m) {
+	if (m != model)
+		user_turned = 0;
 	model = m;
 }
 
@@ -137,6 +149,30 @@ static int load(void) {
 				umin[k] = fminf(umin[k], sm->vertices[v].uv[k]), umax[k] = fmaxf(umax[k], sm->vertices[v].uv[k]);
 		}
 	}
+	// (pointing at you - a dagger end-on was a blob: the user's Orcish Dagger - turned a quarter round to lie across)
+	if (hi[2] - lo[2] > 1.4f * fmaxf(hi[0] - lo[0], hi[1] - lo[1])) {
+		for (int s = 0; s < mesh.submesh_count && s < 8; s++)
+			for (uint32_t v = 0; v < mesh.submeshes[s].vertex_count; v++) {
+				SkmVertex *x = &mesh.submeshes[s].vertices[v];
+				const float px = x->pos[0], nx = x->n[0];
+				x->pos[0] = x->pos[2], x->pos[2] = -px;
+				x->n[0] = x->n[2], x->n[2] = (int8_t)(-nx);
+			}
+		const float l0 = lo[0], h0 = hi[0];
+		lo[0] = lo[2], hi[0] = hi[2], lo[2] = -h0, hi[2] = -l0;
+	}
+	// (a long thing lying across with its flat side up - a blade seen edge-on - stood up to face you)
+	if (hi[0] - lo[0] > 1.4f * fmaxf(hi[1] - lo[1], hi[2] - lo[2]) && hi[2] - lo[2] > 1.5f * (hi[1] - lo[1])) {
+		for (int s = 0; s < mesh.submesh_count && s < 8; s++)
+			for (uint32_t v = 0; v < mesh.submeshes[s].vertex_count; v++) {
+				SkmVertex *x = &mesh.submeshes[s].vertices[v];
+				const float py = x->pos[1], ny = x->n[1];
+				x->pos[1] = x->pos[2], x->pos[2] = -py;
+				x->n[1] = x->n[2], x->n[2] = (int8_t)(-ny);
+			}
+		const float l1 = lo[1], h1 = hi[1];
+		lo[1] = lo[2], hi[1] = hi[2], lo[2] = -h1, hi[2] = -l1;
+	}
 	float r = 0.0f;
 	for (int k = 0; k < 3; k++)
 		centre[k] = (lo[k] + hi[k]) * 0.5f, r = fmaxf(r, (hi[k] - lo[k]) * 0.5f);
@@ -155,8 +191,8 @@ void preview_draw(float time_s) {
 		return;
 	}
 	// Swaying about the vertical, tipped toward the viewer a little; lit from the front left
-	const float a = inspecting ? inspect_yaw : sinf(time_s * TURN_RATE) * SWAY_RAD, ca = cosf(a), sa = sinf(a),
-	            tilt = inspecting ? inspect_tilt : 0.25f, ct = cosf(tilt), st = sinf(tilt);
+	const float a = inspecting ? inspect_yaw : user_turned ? user_yaw : sinf(time_s * TURN_RATE) * SWAY_RAD, ca = cosf(a),
+	            sa = sinf(a), tilt = inspecting ? inspect_tilt : user_turned ? user_tilt : 0.25f, ct = cosf(tilt), st = sinf(tilt);
 	const float light[3] = {-0.45f, 0.55f, 0.70f}, q = 32767.0f / QUANT_M;
 	static ObjectsDynamic draws[8];
 	int nd = 0;

@@ -3,6 +3,7 @@ pack/
 
 # Build outputs
 build/
+build-native/
 *.vpk
 third_party/vitaGL/**/*.o
 third_party/vitaGL/libvitaGL.a

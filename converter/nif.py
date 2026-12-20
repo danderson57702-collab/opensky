@@ -12,7 +12,7 @@ import numpy as np
 NODE_TYPES = {"NiNode", "BSFadeNode", "BSLeafAnimNode", "BSMultiBoundNode", "BSOrderedNode",
               "BSValueNode", "BSTreeNode", "NiSwitchNode", "NiBillboardNode", "BSBlastNode",
               "BSDamageStage", "BSMasterParticleSystem", "NiLODNode"}
-SHAPE_TYPES = {"BSTriShape", "BSLODTriShape", "BSMeshLODTriShape", "BSDynamicTriShape"}
+SHAPE_TYPES = {"BSTriShape", "BSLODTriShape", "BSMeshLODTriShape", "BSDynamicTriShape", "BSSubIndexTriShape"}  # (the last: distant LOD blocks, .bto)
 
 # BSVertexDesc attribute flags (bits 44..55 of the descriptor)
 VF_VERTEX, VF_UV, VF_NORMAL, VF_TANGENT, VF_COLORS, VF_SKINNED = 0x1, 0x2, 0x8, 0x10, 0x20, 0x40
@@ -47,7 +47,7 @@ class Reader:
 
     def sized_string(self):
         n = self.u32()
-        s = self.d[self.p:self.p + n].decode("cp1252")
+        s = self.d[self.p:self.p + n].decode("cp1252", errors="replace")
         self.p += n
         return s
 
@@ -70,6 +70,8 @@ class Shape:
 
 
 class NIF:
+    pose_skins = False  # (skinned shapes posed on the model's own bones: Skyrim's trees - see _pose_skinned)
+
     def __init__(self, data):
         self.data = data
         self._read_header()
@@ -255,9 +257,10 @@ class NIF:
         vertex_offset, vertex_count = r.p, data_size // vertex_size
         r.p += data_size
         tris = []
+        self._last_part_bones = []                           # (each partition's bones: global skin bone indices)
         for _ in range(num_parts):
             nv, nt, nb, ns, nw = r.unpack("5H")
-            r.p += 2 * nb                                    # bones
+            self._last_part_bones.append(r.unpack(f"{nb}H"))  # bones
             if r.u8():
                 r.p += 2 * nv                                # vertex map
             has_weights = r.u8()
@@ -271,6 +274,7 @@ class NIF:
             r.p += 2 + 8                                     # LOD level, global VB, vertex desc
             tris.append(np.frombuffer(self.data, dtype=np.uint16, count=nt * 3, offset=r.p).reshape(nt, 3))
             r.p += 6 * nt
+        self._last_part_tris = [len(t) for t in tris]
         return vertex_offset, vertex_count, desc, np.concatenate(tris).copy() if tris else None
 
     def _read_shape(self, idx):
@@ -295,6 +299,14 @@ class NIF:
             return None
 
         positions, uvs, normals, colors = self._decode_vertices(vertex_offset, vertex_count, desc)
+        posed = False
+        if self.pose_skins and not data_size and (desc >> 44) & VF_SKINNED:  # (trees: their branches skinned to the tree's bones - drawn in
+            # their raw skin space, an aspen's leaf cards hung below the ground and about the trunk: the user's floating
+            # leaves, Dec 19. Posed on the tree's own bones as it stands, into the model's space)
+            p = self._pose_skinned(skin, vertex_offset, vertex_count, desc, tris, positions, normals)
+            if p is not None:
+                positions, normals = p
+                posed = True
         shader_flags = self._shader_flags(shader)
         if colors is not None and shader_flags is not None:
             # Only keep what the material actually uses the vertex colours for
@@ -308,9 +320,102 @@ class NIF:
         # Water surfaces placed with a model (a city's streams and pools) use Skyrim's water
         # shader: drawn as the engine's water
         water = 0 <= shader < len(self.block_types) and self.block_types[shader] == "BSWaterShaderProperty"
-        return Shape(name, positions, uvs, normals, colors, tris,
-                     WATER_TEXTURE if water else self._shader_diffuse(shader), False if water else self._alpha_test(alpha),
-                     self._effect_source(shader), double_sided, decal), (flags, t, rot, scale)
+        shape = Shape(name, positions, uvs, normals, colors, tris,
+                      WATER_TEXTURE if water else self._shader_diffuse(shader), False if water else self._alpha_test(alpha),
+                      self._effect_source(shader), double_sided, decal)
+        shape.posed = posed  # (already in the model's space: not placed under its parents again)
+        return shape, (flags, t, rot, scale)
+
+    def _node_worlds(self):
+        """Every node's transform in the model's space (4x4, root as identity), for posing skinned shapes."""
+        if getattr(self, "_worlds", None) is not None:
+            return self._worlds
+        self._worlds = {}
+
+        def walk(idx, m, is_root):
+            if idx < 0 or idx >= len(self.block_types) or self.block_types[idx] not in NODE_TYPES or idx in self._worlds:
+                return
+            _name, _flags, t, rot, scale, children = self._read_node(idx)
+            local = np.eye(4)
+            if not is_root:
+                local[:3, :3] = np.asarray(rot, dtype=np.float64).reshape(3, 3) * scale
+                local[:3, 3] = t
+            w = m @ local
+            self._worlds[idx] = w
+            for c in children:
+                walk(c, w, False)
+        walk(0, np.eye(4), True)
+        return self._worlds
+
+    def _pose_skinned(self, skin, voff, vcount, desc, tris, positions, normals):
+        """A skinned shape's vertices on its bones as they stand: sum of w * Bone * SkinToBone * Overall * v; the vertex's
+        bone index is its partition's (each partition its own bone list). None if it can't be read."""
+        try:
+            sr = Reader(self.data, self.block_offsets[skin])
+            data_idx, _part, _root = sr.i32(), sr.i32(), sr.i32()
+            bone_nodes = sr.unpack(f"{sr.u32()}i")
+            if data_idx < 0 or self.block_types[data_idx] != "NiSkinData":
+                return None
+            r = Reader(self.data, self.block_offsets[data_idx])
+            o = r.unpack("13f")
+            overall = np.eye(4)
+            overall[:3, :3] = np.asarray(o[:9]).reshape(3, 3) * o[12]
+            overall[:3, 3] = o[9:12]
+            nb, has_w = r.u32(), r.u8()
+            s2b = []
+            for _ in range(nb):
+                v = r.unpack("13f")
+                r.unpack("4f")              # bounding sphere
+                nvw = r.u16()               # (always there; its weights only with has_w)
+                if has_w:
+                    r.p += nvw * 6
+                m = np.eye(4)
+                m[:3, :3] = np.asarray(v[:9]).reshape(3, 3) * v[12]
+                m[:3, 3] = v[9:12]
+                s2b.append(m)
+            worlds = self._node_worlds()
+            if any(b not in worlds for b in bone_nodes):  # (a bone outside the model's tree: as it was)
+                return None
+            mats = np.stack([worlds.get(bone_nodes[g], np.eye(4)) @ s2b[g] @ overall for g in range(min(nb, len(bone_nodes)))])
+            # the vertices' weights and partition-local bone indices
+            stride, skin_off = (desc & 0xF) * 4, ((desc >> 28) & 0xF) * 4
+            raw = np.frombuffer(self.data, dtype=np.uint8, count=vcount * stride, offset=voff).reshape(vcount, stride)
+            weights = raw[:, skin_off:skin_off + 8].copy().view(np.float16).reshape(vcount, 4).astype(np.float64)
+            local = raw[:, skin_off + 8:skin_off + 12].astype(np.int64)
+            part_of = np.zeros(vcount, np.int64)  # (the partition each vertex's triangles are in)
+            start = 0
+            # (the triangles were concatenated partition by partition: their counts from the partitions' bone lists'
+            # order - recover each vertex's partition from its triangles)
+            counts = getattr(self, "_last_part_tris", None)
+            if counts is not None:
+                for p, n in enumerate(counts):
+                    part_of[tris[start:start + n].reshape(-1)] = p
+                    start += n
+            lut = [np.asarray(b, np.int64) for b in self._last_part_bones]
+            glob = np.zeros_like(local)
+            for p, b in enumerate(lut):
+                sel = part_of == p
+                glob[sel] = b[np.clip(local[sel], 0, len(b) - 1)]
+            glob = np.clip(glob, 0, len(mats) - 1)
+            wsum = weights.sum(1, keepdims=True)
+            weights = weights / np.where(wsum > 0, wsum, 1)
+            hp = np.concatenate([positions.astype(np.float64), np.ones((vcount, 1))], axis=1)
+            pos = np.zeros((vcount, 3))
+            nrm = np.zeros((vcount, 3)) if normals is not None else None
+            for k in range(4):
+                m = mats[glob[:, k]]
+                w = weights[:, k:k + 1]
+                pos += w * np.einsum("nij,nj->ni", m, hp)[:, :3]
+                if nrm is not None:
+                    nrm += w * np.einsum("nij,nj->ni", m[:, :3, :3], normals.astype(np.float64))
+            if not np.all(np.isfinite(pos)):
+                return None
+            if nrm is not None:
+                nrm /= np.maximum(np.linalg.norm(nrm, axis=1, keepdims=True), 1e-6)
+                nrm = nrm.astype(np.float32)
+            return pos.astype(np.float32), nrm
+        except (struct.error, ValueError, IndexError):
+            return None
 
     # --- animation (doors, chests: Skyrim's Open / Close sequences) ------------
 
@@ -358,6 +463,27 @@ class NIF:
         if pose is None:
             return {}
         return {self.string(Reader(self.data, self.block_offsets[nodes[0]]).i32()): pose}
+
+    def controlled_transform_ends(self):
+        """sequence_end_pose for a model whose parts carry their own transform controllers (no sequence:
+        Skyrim's Nordic levers, norlever01/02 - their Havok behaviour plays these keys): for each
+        NiTransformController, its target node's name -> its interpolator's last keys."""
+        out = {}
+        for i, t in enumerate(self.block_types):
+            if t != "NiTransformController":
+                continue
+            r = Reader(self.data, self.block_offsets[i])
+            r.i32()  # next controller
+            r.unpack("H4f")  # flags, frequency, phase, start, stop
+            target, interp = r.i32(), r.i32()
+            if not (0 <= target < len(self.block_types) and 0 <= interp < len(self.block_types)):
+                continue
+            if self.block_types[interp] != "NiTransformInterpolator" or "Node" not in self.block_types[target]:
+                continue
+            pose = self._transform_interpolator_end(interp)
+            if pose is not None:
+                out[self.string(Reader(self.data, self.block_offsets[target]).i32())] = pose
+        return out
 
     def _transform_interpolator_end(self, idx):
         r = Reader(self.data, self.block_offsets[idx])
@@ -547,6 +673,8 @@ class NIF:
             if flags & 1 or shape.name.lower().startswith("editormarker"):
                 return
             wrot, wtrans, wscale = _compose(prot, ptrans, pscale, rot, t, scale)
+            if getattr(shape, "posed", False):  # (posed on its bones: already in the model's space)
+                wrot, wtrans, wscale = np.eye(3), np.zeros(3), 1.0
             # einsum instead of @: numpy 2.0's Accelerate matmul emits spurious FP warnings on macOS
             pos = np.einsum("ij,nj->ni", wrot, shape.positions.astype(np.float64)) * wscale + wtrans
             shape.positions = pos.astype(np.float32)

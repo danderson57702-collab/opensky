@@ -25,7 +25,10 @@ void projectiles_take_split(float *magic, float *arrows);
 int projectiles_fire_bolt(const float pos[3], const float dir[3], float speed, int element, float damage, float area);
 // ... a mage's at you (its element and damage: its own spell's)
 int projectiles_fire_hostile_bolt(const float pos[3], const float dir[3], float speed, int element, float damage, float area);
-void projectiles_set_stagger(int shot); // (a dual-cast bolt with Impact: what it strikes staggers)
+void projectiles_set_stagger(int shot);
+// A spell's look (fxmodel effects, -1 none): its model in flight, its burst where it strikes
+void projectiles_set_art_scale(int shot, float scale); // (before projectiles_set_art: a dual cast's, larger)
+void projectiles_set_art(int shot, int flight, int expl); // (a dual-cast bolt with Impact: what it strikes staggers)
 // A frostbite spider's spit at the player: a glob arcing as it flies; it poisons
 // (damage a second, for seconds) where it lands on them
 void projectiles_fire_spit(const float pos[3], const float dir[3], float speed, float gravity, float dps, float seconds);

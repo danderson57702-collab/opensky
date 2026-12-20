@@ -137,9 +137,11 @@ HAIR_MIN_LUMINANCE = 0.2  # (dark hair: its strands kept from a black mass - at 
 
 
 def _hair_color(tint):
-    """Vertex tint for hair, brows and beards: the hair colour x 2 (as Skyrim's shader), with
-    dark colours lifted so the strands in the texture still show instead of a black mass."""
-    c = np.array(tint, np.float64) * 2.0
+    """Vertex tint for hair, brows and beards: the head's hair tint as it is (the FaceGen head's is already the
+    hair colour x 2, as Skyrim's shader takes it: Lydia's HairColor11Black (26, 28, 28) is (52, 56, 56) there -
+    doubled again she was a light grey that read as blonde), dark colours lifted so the strands in the texture
+    still show instead of a black mass."""
+    c = np.array(tint, np.float64)
     lum = 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2]
     if lum < HAIR_MIN_LUMINANCE:
         c = c * (HAIR_MIN_LUMINANCE / max(lum, 1e-3)) if lum > 0.02 else np.full(3, HAIR_MIN_LUMINANCE)
@@ -839,7 +841,13 @@ class Exporter:
         self.exported = []
         talk = Dialogue(self.lo, self.world.cells, self.world, pack)
         self.talk = talk  # (the quests' lines use it too: quests.py)
-        for npc, gid in humanoid_npcs(self.lo, facegen):
+        unique = set()  # (the quests' unique actors: a templated one with its own face is still someone - ALUA)
+        for p in self.lo.plugins:
+            for q in p.records_of_type("QUST"):
+                for t, v in q.subrecords():
+                    if t == "ALUA" and len(v) >= 4:
+                        unique.add(self.lo.global_id(q.plugin, struct.unpack("<I", v[:4])[0]))
+        for npc, gid in humanoid_npcs(self.lo, facegen, unique):
             eid = npc.editor_id()
             if "dead" in eid.lower() or eid in FOES:
                 continue

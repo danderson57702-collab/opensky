@@ -21,6 +21,7 @@
 #include "objects.h"
 #include "skmesh.h"
 #include "traps.h"
+#include "stream.h"
 #include "activators.h"
 #include "ui.h"
 #include "gamelog.h"
@@ -33,7 +34,8 @@
 #define REACH_M 2.8f         // from the eye
 #define CONTAINER_AIM_M 0.55f // how near the crosshair has to pass a container's middle...
 #define ITEM_AIM_M 0.22f      // ...or a loose thing
-#define PLANT_AIM_M 0.45f     // ...or a plant to harvest (a bush, a cluster of mushrooms)
+#define PLANT_AIM_M 0.45f     // ...or a plant to harvest (a bush, a cluster of mushrooms) - unless its own is given:
+#define PLANT_AIM_STEP_M 0.02f //  the flags' upper six bits, its model's bounds (converter/interiors.py plant_aim)
 #define NO_MODEL 0xFFFF       // (a loose item drawn with the scenery: a plant)
 #define DRAW_RADIUS_M 30.0f
 #define QUANT_M 4.0f
@@ -52,6 +54,7 @@ typedef struct {
 	int loaded;
 	SkmMesh mesh;
 	unsigned tex[8];
+	unsigned ibo[8]; // (its indices on the GPU: made at its first draw, kept - the models stay read)
 	float uv_c[2], uv_e;
 } ItemModel;
 
@@ -59,12 +62,22 @@ typedef struct {
 	uint32_t ref;
 	int item, owned; // (harvest: item is a container index)
 	int harvest;
+	float aim_r; // (a plant's aim radius, from its model's bounds; 0: PLANT_AIM_M)
 	int count; // dropped things: how many lie there (0: a placed thing)
 	ItemModel *model;
 	float m[9], t[3];
 	uint8_t tint[3];
 	ObjectVertex *verts[8]; // placed (once)
+	unsigned vbo[8];        // ... and on the GPU (then verts let go): drawn from there - Bryling's House's hundreds of things
+	// copied out each frame took 15 ms of the game's time and filled skygl's frame ring (the user's 13 fps, Dec 19)
 } Loose;
+
+static void loose_release(Loose *l) { // (its placed vertices let go, here and on the GPU)
+	for (int s = 0; s < 8; s++) {
+		free(l->verts[s]), l->verts[s] = NULL;
+		objects_buffer_free(l->vbo[s]), l->vbo[s] = 0;
+	}
+}
 
 static char pack[128];
 static Container containers[MAX_CONTAINERS];
@@ -129,8 +142,7 @@ static ItemModel *model_for(int index) {
 
 static void clear(void) {
 	for (int i = 0; i < loose_count; i++)
-		for (int s = 0; s < 8; s++)
-			free(loose[i].verts[s]);
+		loose_release(&loose[i]);
 	container_count = loose_count = 0;
 	waiting_count = 0;
 	open_lid = -1;
@@ -174,6 +186,7 @@ static const uint8_t *append(const uint8_t *p, const uint8_t *end, int sized) {
 		memcpy(&item, p + 4, 2);
 		memcpy(&model, p + 6, 2);
 		l.item = item, l.owned = (p[8] & OWNED) != 0, l.harvest = (p[8] & HARVEST) != 0;
+		l.aim_r = (p[8] >> 2) * PLANT_AIM_STEP_M; // (a plant's, in the flags' upper bits: a cluster spread round, up a trunk)
 		memcpy(l.tint, p + 9, 3);
 		memcpy(l.m, p + 12, 36);
 		memcpy(l.t, p + 48, 12);
@@ -253,8 +266,7 @@ static void add_dropped(void) {
 void loot_refresh_dropped(void) {
 	for (int i = 0; i < loose_count; i++)
 		if (loose[i].count > 0) {
-			for (int s = 0; s < 8; s++)
-				free(loose[i].verts[s]);
+			loose_release(&loose[i]);
 			loose[i--] = loose[--loose_count];
 		}
 	add_dropped();
@@ -273,9 +285,128 @@ void loot_world_changed(void) {
 	ext_cx = 1 << 30;
 }
 
+// The cells' loot files, kept and read ahead on the stream thread: crossing into a cell read all nine around it again on
+// the main core - 40 to 150 ms a crossing on the Vita (Dec 19's log); now they're here already
+#define LOOT_CACHE 32
+typedef struct {
+	char path[200];
+	uint8_t *data; // (NULL with ready set: no such file)
+	long size;
+	int ready, loading, cx, cy;
+} LootFile;
+static LootFile loot_files[LOOT_CACHE];
+
+typedef struct {
+	StreamJob job;
+	int slot;
+	char path[200];
+	uint8_t *data;
+	long size;
+} LootRead;
+
+static void loot_read_work(StreamJob *j) {
+	LootRead *r = (LootRead *)j;
+	r->data = file_read_all(r->path, &r->size);
+}
+
+static int loot_read_finish(StreamJob *j, unsigned long long deadline_us) {
+	(void)deadline_us;
+	LootRead *r = (LootRead *)j;
+	LootFile *f = &loot_files[r->slot];
+	if (f->loading && !strcmp(f->path, r->path)) {
+		f->data = r->data, f->size = r->size, f->ready = 1, f->loading = 0;
+		r->data = NULL;
+	}
+	return 1;
+}
+
+static void loot_read_discard(StreamJob *j) {
+	LootRead *r = (LootRead *)j;
+	free(r->data);
+	free(r);
+}
+
+static int loot_read_priority(StreamJob *j) {
+	(void)j;
+	return STREAM_PRIORITY(1, 0);
+}
+
+static int loot_file_find(const char *path) {
+	for (int i = 0; i < LOOT_CACHE; i++)
+		if ((loot_files[i].ready || loot_files[i].loading) && !strcmp(loot_files[i].path, path))
+			return i;
+	return -1;
+}
+
+static int loot_file_slot(int cx, int cy) { // (a free one, or the one farthest from this cell not being read)
+	int best = -1, best_d = -1;
+	for (int i = 0; i < LOOT_CACHE; i++) {
+		const LootFile *f = &loot_files[i];
+		if (f->loading)
+			continue;
+		const int d = !f->ready ? 1 << 20 : abs(f->cx - cx) + abs(f->cy - cy);
+		if (d > best_d)
+			best = i, best_d = d;
+	}
+	if (best >= 0) {
+		free(loot_files[best].data);
+		memset(&loot_files[best], 0, sizeof(loot_files[best]));
+	}
+	return best;
+}
+
+static void loot_path(char *out, int size, int cx, int cy) {
+	snprintf(out, size, "%sobjects/%s_%d_%d.skloot", pack, worlds_prefix(cx, cy), cx, cy);
+}
+
+// One cell's file: from the cache, else read now (its own copy - the caller frees it)
+static uint8_t *loot_file_get(int cx, int cy, long *size, int *cached) {
+	char path[200];
+	loot_path(path, sizeof(path), cx, cy);
+	const int i = loot_file_find(path);
+	if (i >= 0 && loot_files[i].ready) {
+		*size = loot_files[i].size, *cached = 1;
+		return loot_files[i].data;
+	}
+	*cached = 0;
+	return file_read_all(path, size);
+}
+
+static void loot_prefetch(int cx, int cy) { // (the 5x5 round the player: one read in flight at a time)
+	for (int i = 0; i < LOOT_CACHE; i++)
+		if (loot_files[i].loading)
+			return;
+	for (int r = 1; r <= 2; r++)
+		for (int dy = -r; dy <= r; dy++)
+			for (int dx = -r; dx <= r; dx++) {
+				if (abs(dx) != r && abs(dy) != r)
+					continue;
+				char path[200];
+				loot_path(path, sizeof(path), cx + dx, cy + dy);
+				if (loot_file_find(path) >= 0)
+					continue;
+				const int slot = loot_file_slot(cx, cy);
+				LootRead *rd = calloc(1, sizeof(*rd));
+				if (slot < 0 || !rd) {
+					free(rd);
+					return;
+				}
+				LootFile *f = &loot_files[slot];
+				snprintf(f->path, sizeof(f->path), "%s", path);
+				f->loading = 1, f->cx = cx + dx, f->cy = cy + dy;
+				rd->slot = slot;
+				snprintf(rd->path, sizeof(rd->path), "%s", path);
+				rd->job.work = loot_read_work, rd->job.finish = loot_read_finish, rd->job.discard = loot_read_discard;
+				rd->job.priority = loot_read_priority, rd->job.what = "loot";
+				stream_submit(&rd->job);
+				return;
+			}
+}
+
 void loot_exterior(int cx, int cy) {
 	if (cx == ext_cx && cy == ext_cy) {
 		loot_models_step();
+		loot_prefetch(cx, cy);
 		return;
 	}
 	const unsigned long long t0 = stream_now_us();
@@ -288,10 +419,9 @@ void loot_exterior(int cx, int cy) {
 	doors_load(NULL, NULL); // (outdoors the moving parts are containers' lids, traps, puzzles, a few doors)
 	for (int dy = -1; dy <= 1; dy++)
 		for (int dx = -1; dx <= 1; dx++) {
-			char path[256];
-			snprintf(path, sizeof(path), "%sobjects/%s_%d_%d.skloot", pack, worlds_prefix(cx + dx, cy + dy), cx + dx, cy + dy);
 			long size = 0;
-			uint8_t *d = file_read_all(path, &size);
+			int cached = 0;
+			uint8_t *d = loot_file_get(cx + dx, cy + dy, &size, &cached);
 			if (d && size >= 16 && !memcmp(d, "SKLO", 4)) {
 				const int version = *(const uint16_t *)(d + 4);
 				const uint8_t *after = append(d + 16, d + size, version >= 2);
@@ -301,7 +431,8 @@ void loot_exterior(int cx, int cy) {
 				if (version >= 6)
 					doors_append(after_a, d + size); // (its doors that open in place: a tower's)
 			}
-			free(d);
+			if (!cached)
+				free(d);
 		}
 	defer_models = 0;
 	add_dropped();
@@ -356,7 +487,8 @@ int loot_aim(const float eye[3], const float dir[3], float *along, const char **
 	for (int i = 0; i < container_count + loose_count; i++) {
 		const int is_container = i < container_count;
 		const float *c = is_container ? containers[i].centre : loose[i - container_count].t;
-		const float r = is_container ? containers[i].radius : loose[i - container_count].model ? ITEM_AIM_M : PLANT_AIM_M;
+		const Loose *li = is_container ? NULL : &loose[i - container_count];
+		const float r = is_container ? containers[i].radius : li->model ? ITEM_AIM_M : li->aim_r > 0.0f ? li->aim_r : PLANT_AIM_M;
 		float t;
 		if (aim_hits(eye, dir, c, r, REACH_M + r * 0.5f, &t) && t < best_t)
 			best = i, best_t = t;
@@ -442,8 +574,7 @@ int loot_activate(int target, int *handle, const char **name) {
 		else if (!l->count)
 			items_set_taken(l->ref);
 		ui_notice(text, 2.0f);
-		for (int s = 0; s < 8; s++)
-			free(l->verts[s]);
+		loose_release(l);
 		loose[i] = loose[--loose_count]; // (gone from the world)
 		return 1;
 	}
@@ -489,6 +620,11 @@ static void place_verts(ObjectVertex *out, const SkmSubmesh *sm, const ItemModel
 		float w[3];
 		for (int k = 0; k < 3; k++)
 			w[k] = m[k * 3] * p[0] + m[k * 3 + 1] * p[1] + m[k * 3 + 2] * p[2];
+		if (!(fabsf(w[0]) < QUANT_M && fabsf(w[1]) < QUANT_M && fabsf(w[2]) < QUANT_M)) { // (out of its reach, or NaN: a
+			static int told;                                                       //  stretched corner - the arrow streaks?)
+			if (told++ < 8)
+				game_log("loot: a moving corner out of reach (%.2f %.2f %.2f), vertex %u of %u", w[0], w[1], w[2], v, sm->vertex_count);
+		}
 		o->x = (int16_t)fmaxf(-32767.0f, fminf(32767.0f, w[0] * q));
 		o->y = (int16_t)fmaxf(-32767.0f, fminf(32767.0f, w[1] * q));
 		o->z = (int16_t)fmaxf(-32767.0f, fminf(32767.0f, w[2] * q));
@@ -583,19 +719,25 @@ void loot_draw(float cam_x, float cam_z) {
 		if (!terrain_rect_in_view(l->t[0] - 1.0f, l->t[2] - 1.0f, l->t[0] + 1.0f, l->t[2] + 1.0f) ||
 		    !objects_point_in_sight(l->t[0], l->t[1], l->t[2]))
 			continue;
-		const ItemModel *im = l->model;
+		ItemModel *im = l->model;
 		if (!im) // (a plant: drawn with the scenery)
 			continue;
 		for (int s = 0; s < im->mesh.submesh_count && s < 8 && nd < 512; s++) {
 			const SkmSubmesh *sm = &im->mesh.submeshes[s];
-			if (!l->verts[s]) { // placed once: model space -> world, the light at the spot
+			if (!l->verts[s] && !l->vbo[s]) { // placed once: model space -> world, the light at the spot
 				l->verts[s] = malloc(sm->vertex_count * sizeof(ObjectVertex));
 				if (!l->verts[s])
 					continue;
 				place_verts(l->verts[s], sm, im, l->m, l->tint);
+				if (!im->ibo[s])
+					im->ibo[s] = objects_buffer(0, 1, sm->indices, (int)(sm->index_count * sizeof(sm->indices[0])));
+				if (im->ibo[s] && (l->vbo[s] = objects_buffer(0, 0, l->verts[s], (int)(sm->vertex_count * sizeof(ObjectVertex)))))
+					free(l->verts[s]), l->verts[s] = NULL; // (on the GPU now)
 			}
 			ObjectsDynamic *d = &draws[nd++];
 			memset(d, 0, sizeof(*d));
+			if (l->vbo[s])
+				d->vbo = l->vbo[s], d->ibo = im->ibo[s];
 			d->vertices = l->verts[s];
 			d->vertex_count = (int)sm->vertex_count;
 			d->indices = sm->indices;

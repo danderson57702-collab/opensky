@@ -97,6 +97,9 @@ WATER_TEXTURE = "_water"  # engine draws this as translucent water, no texture f
 SKCO_VERSION = 1
 COLLISION_BOX_MODEL = "marker_collisionbox"  # (Skyrim's CollisionMarker boxes: ModelConverter.collision_box)
 XPRM_BOX = 1
+# A collision box's layer (its XTRI) it blocks the player on (Skyrim's OL_*): static, anim static, terrain, ground,
+# invisible wall, collision box, character controller, stair helper - not navcut (49), triggers, picks, camera...
+COLLISION_BOX_BLOCKING_LAYERS = {1, 2, 13, 17, 27, 30, 31, 35}
 # Collision on effects (salmon jumps, waterfalls) and critters are trigger volumes, not walls
 NO_COLLISION_PREFIXES = ("critters\\",)
 # Effects' collision is mostly for their own sake (salmon leaping, debris, moths) - but a creek's
@@ -109,7 +112,16 @@ EFFECTS_PREFIX, EFFECTS_SOLID_LAYERS = "effects\\", {1}
 LOD_MIN_RADIUS_M = 15.0
 MID_MIN_RADIUS_M = 6.0  # (bake_cells LARGE_RADIUS_M: every large object has a mid mesh beyond ~50 m)
 
-FX_FIRE, FX_GLOW = 0, 1
+FX_FIRE, FX_GLOW, FX_SMOKE = 0, 1, 2
+# Skyrim's smoke columns are particle systems only (no shapes): each placement becomes a smoke point, its column's width
+# and height in meters, drawn by the engine as soft rising puffs (chimneys, Riverwood's smithy, burning buildings)
+SMOKE_COLUMNS = {
+    "effects\\ambient\\fxsmokechimney01.nif": (1.3, 12.0),
+    "effects\\ambient\\fxsmokechimney02.nif": (1.1, 10.0),
+    "effects\\ambient\\fxsmokeriverwoodsmith01.nif": (1.3, 13.0),
+    "effects\\bfxsmokeburningvol.nif": (3.0, 12.0),
+    "effects\\bfxsmokeburningvolheavy.nif": (4.0, 16.0),
+}
 FIRE_ATLAS = "textures\\effects\\fxfireatlas02.dds"  # 4x2 flipbook of flame frames
 
 
@@ -159,8 +171,19 @@ LEGIBLE_TEXTURE_SIZE = 256
 ACTOR_TEXTURE_PATHS = ("textures\\actors\\", "textures\\armor\\", "textures\\clothes\\")  # people: seen up close
 
 
+FAR_LAND_TEXTURE_SIZE = 128  # (Skyrim's far land, a 16-cell block a texture: past the fog and hazed, 7 m a texel)
+# Skyrim's distant objects and trees each share ONE sheet (2048 and 1024 px) for the whole map: at 128 px every rock face
+# and snowfield came out one flat patch - grey shards on the mountains, a tester's "floating chunks". ~1 MB of video memory.
+DISTANT_SHEET_SIZES = {"textures\\terrain\\tamriel\\objects\\": 1024, "textures\\terrain\\tamriel\\trees\\": 512}
+
+
 def texture_budget(texture_path):
     p = texture_path.lower()
+    if p.startswith("textures\\terrain\\") and ".16." in p:
+        return FAR_LAND_TEXTURE_SIZE
+    for prefix, size in DISTANT_SHEET_SIZES.items():
+        if p.startswith(prefix):
+            return size
     if p.startswith(ACTOR_TEXTURE_PATHS):
         return LEGIBLE_TEXTURE_SIZE
     return LEGIBLE_TEXTURE_SIZE if any(k in p for k in LEGIBLE_TEXTURE_KEYWORDS) else DEFAULT_TEXTURE_SIZE
@@ -168,6 +191,7 @@ def texture_budget(texture_path):
 
 # Card thinning keeps foliage affordable, but architecture uses card clusters too
 # (thatch roofs, shingles) and must keep every card
+FULL_TREE_PREFIXES = ("landscape\\trees\\", "landscape\\grass\\")  # (kept whole: every leaf card, near and mid distance)
 VEGETATION_PATHS = ("landscape\\plants\\", "landscape\\trees\\", "landscape\\grass\\", "plants\\",
                     "landscape\\flora\\")
 
@@ -301,7 +325,7 @@ class ModelConverter:
         self.stats["collision meshes"] += 1
         self.stats["collision triangles"] += len(tris)
 
-    def _write_mid(self, name, shapes, thin, precise=True):
+    def _write_mid(self, name, shapes, thin, precise=True, whole=False):
         """Mid-distance LOD (5x5 cells around the player): a moderate simplification of
         the real model, so buildings don't turn into Skyrim's cardboard distant models
         until they're well into the haze."""
@@ -309,7 +333,8 @@ class ModelConverter:
         if not submeshes:
             return None
         for sub in submeshes:
-            simplify_submesh(sub, lod=LOD_MID, thin_cards=thin, precise=precise)
+            if not whole:  # (a tree: as it is - see FULL_TREE_PREFIXES)
+                simplify_submesh(sub, lod=LOD_MID, thin_cards=thin, precise=precise)
             self._convert_texture(sub)
         layer_road(self.current_path, submeshes)
         mid_name = name + "__mid"
@@ -346,6 +371,7 @@ class ModelConverter:
     def _convert(self, model_path, lod_path=None, existing_idx=None):
         try:
             nif = NIF(find(self.mesh_archives, "meshes\\" + model_path))
+            nif.pose_skins = model_path.startswith("landscape\\trees\\")  # (their branches skinned: on their bones)
             shapes = nif.shapes()
         except (KeyError, ValueError, IndexError, struct.error) as e:
             self.stats[f"unreadable: {type(e).__name__}"] += 1
@@ -360,17 +386,24 @@ class ModelConverter:
                 s.texture, s.alpha_test, s.double_sided = s.effect_texture, True, True
         submeshes = build_submeshes(shapes)
         # Smoke columns use glow maps too; they aren't fires
-        fx = [] if is_water or "smoke" in model_path else effect_points(shapes)
+        # (and a building's lit windows use glow maps too - Riften's houses were set ablaze)
+        fx = [(FX_SMOKE, 0.0, 0.0, 0.0) + SMOKE_COLUMNS[model_path]] if model_path in SMOKE_COLUMNS \
+            else [] if is_water or "smoke" in model_path or (model_path.startswith("architecture\\") and "fire" not in model_path) \
+            else effect_points(shapes)
         if not submeshes and not fx:
             self.stats["no textured geometry"] += 1
             return None
-        thin = is_vegetation(model_path)
+        # Trees in full (the user's choice, Dec 19: "full models everywhere" - thinned to a third of their leaf cards and
+        # simplified, the pines were skinny sticks): every card as Skyrim has it, near and in the mid distance
+        full_tree = model_path.startswith(FULL_TREE_PREFIXES)
+        thin = is_vegetation(model_path) and not full_tree
         # Only pieces that meet or lie on each other need the precise full detail (see meshes.py)
         precise = not (model_path.startswith(LANDSCAPE_PREFIXES) and not model_path.startswith(ROAD_MODEL_PREFIX))
         for sub in submeshes:
             if not is_water and sub["texture"] != WATER_TEXTURE:  # (a model's water shapes: as they are)
-                simplify_submesh(sub, thin_cards=thin, precise=precise,
-                                 lock_border=model_path.startswith(LANDSCAPE_SEAM_PREFIXES))
+                if not full_tree:
+                    simplify_submesh(sub, thin_cards=thin, precise=precise,
+                                     lock_border=model_path.startswith(LANDSCAPE_SEAM_PREFIXES))
                 self._convert_texture(sub)
         layer_road(model_path, submeshes)
         self.current_path = model_path
@@ -398,7 +431,7 @@ class ModelConverter:
                 if lod:
                     self.lods[idx] = lod
             if lod_path or radius > MID_MIN_RADIUS_M:
-                mid = self._write_mid(name, shapes, thin, precise)
+                mid = self._write_mid(name, shapes, thin, precise, whole=full_tree)
                 if mid:
                     self.mids[idx] = mid
         if fx:
@@ -487,8 +520,19 @@ class ModelConverter:
                         motion = (np.array([0.0, 1.0, 0.0]), 0.0, np.array([0.0, rise, 0.0]))
                     elif "chain" in node.lower():
                         motion = (np.array([0.0, 1.0, 0.0]), 0.0, np.array([0.0, -0.25, 0.0]))
-                    else:  # a lever's handle: over about its base's long side
+                    else:  # a lever's handle: as its own keys turn it (norlever01/02: 45 degrees about the plate's
+                        # side - a wall lever's handle tips down; turned about model X it spun about its own length)
                         motion = (np.array([1.0, 0.0, 0.0]), 0.9, zero)
+                        end = nif.controlled_transform_ends().get(node)
+                        parent = nif.node_parent_world(node)
+                        if end is not None and end[0] is not None and parent is not None:
+                            pr = parent[0]
+                            lc_r = pr.T @ world[0]
+                            rd = pr @ end[0] @ lc_r.T @ pr.T
+                            angle = float(np.arccos(np.clip((np.trace(rd) - 1.0) / 2.0, -1.0, 1.0)))
+                            axis = np.array([rd[2, 1] - rd[1, 2], rd[0, 2] - rd[2, 0], rd[1, 0] - rd[0, 1]])
+                            if np.linalg.norm(axis) > 1e-6 and angle > 1e-3:
+                                motion = (C @ (axis / np.linalg.norm(axis)), angle, zero)
                     if idx is not None:
                         result = (still_idx, [(idx, pivot, motion[0], motion[1], motion[2])])
                         self.stats["animated activators"] += 1
@@ -733,6 +777,8 @@ def write_spell_textures(pack, tex_archives):
       fx_rays    Healing's gleams: the fxbrightfash01 starburst
       fx_sparks  fxglowysparks: 4 x 4 sparks
       fx_white   fxglowwhite01: a soft white glow
+      fx_sunglare  sky\\sunglare: the sun's glare
+      fx_smoke   smokeparticles01: 4 x 4 smoke wisps (chimneys, the smithy)
       fx_ring    a soft ring (Healing's circle at the caster's feet)
       fx_rune    runefire01's sigil (Fire Rune), fx_bolt fxlightningbolt01's two bolt strips
                  (Sparks), fx_arcs shockarcs01's 2 x 2 arcs (Sparks' crackle)
@@ -761,10 +807,22 @@ def write_spell_textures(pack, tex_archives):
     alpha = np.clip(g * 1.6, 0, 1)
     write("fx_flame", Image.fromarray((np.dstack([rgb, alpha]) * 255).astype(np.uint8)), 512)
 
-    rays = np.asarray(load("fxbrightfash01").convert("L").resize((128, 128), Image.LANCZOS))
-    write("fx_rays", _white(rays), 128)
+    rays = np.asarray(load("fxbrightfash01").convert("L").resize((128, 128), Image.LANCZOS)).astype(np.float32)
+    # (its rays run out to the square's edges: drawn large - the sun's, a spell's - the square showed. Faded out round,
+    # nothing left at the circle inside the square: the user's "giant rectangle around the sun", Dec 19)
+    rr = np.linalg.norm(np.mgrid[-1:1:128j, -1:1:128j], axis=0)
+    rays *= np.clip((1.0 - rr) / 0.45, 0, 1) ** 1.6
+    write("fx_rays", _white(np.clip(rays, 0, 255).astype(np.uint8)), 128)
     write("fx_sparks", _white(load("fxglowysparks").getchannel("A")), 64)
     write("fx_white", _white(load("fxglowwhite01").getchannel("A").resize((64, 64), Image.LANCZOS)), 64)
+    # Chimney and forge smoke: Skyrim's smokeparticles01, 4 x 4 wisps (the smithy's particles) - each puff of a column
+    # its own (was a made-up round blob: a column of white balls, the user's Dec 19). Its alpha is faint: raised
+    sm = np.asarray(load("smokeparticles01").getchannel("A").resize((256, 256), Image.LANCZOS)).astype(np.float32)
+    write("fx_smoke", _white(np.clip(sm * 2.6, 0, 255).astype(np.uint8)), 256)
+    # The sun's glare: Skyrim's own sky\sunglare (its alpha the shape: a bright core, rays fading out before the edge -
+    # the user's Dec 19 "giant rectangle" was the spell starburst drawn at the sun)
+    glare = Image.open(io.BytesIO(find(tex_archives, "textures\\sky\\sunglare.dds"))).convert("RGBA").getchannel("A")
+    write("fx_sunglare", _white(glare.resize((256, 256), Image.LANCZOS)), 256)
     r = np.linalg.norm(np.mgrid[-1:1:128j, -1:1:128j], axis=0)
     ring = np.clip(1.0 - np.abs(r - 0.82) / 0.14, 0, 1) ** 1.5 + 0.25 * np.clip(1.0 - np.abs(r - 0.55) / 0.08, 0, 1)
     write("fx_ring", _white((np.clip(ring, 0, 1) * 255).astype(np.uint8)), 128)
@@ -787,6 +845,10 @@ def entry_for_ref(load_order, models, ref, skipped):
     base = load_order.record(base_id, PLACEABLE_TYPES) if base_id is not None else None
     xprm = ref.sub("XPRM")
     if base is not None and base.editor_id() == "CollisionMarker" and xprm and len(xprm) >= 32 and struct.unpack_from("<I", xprm, 28)[0] == XPRM_BOX:
+        xtri = ref.sub("XTRI")
+        if xtri and struct.unpack_from("<I", xtri)[0] not in COLLISION_BOX_BLOCKING_LAYERS:
+            skipped["collision boxes the player walks through"] += 1
+            return None  # (navmesh cuts and the like: knee-high invisible walls in Fort Greenwall's gate, Dec 19)
         # (an invisible box of collision: its half-extents, Skyrim's axes -> engine x, z, -y)
         hx, hy, hz = struct.unpack_from("<3f", xprm)
         xscl = ref.sub("XSCL")

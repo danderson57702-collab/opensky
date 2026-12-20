@@ -515,6 +515,13 @@ int activators_lever_near(const float pos[3], float radius, float out[3], int sk
 	return best;
 }
 
+void activators_list(void) { // (a test's "lootlist": the levers and chains here, where)
+	for (int i = 0; i < act_count; i++)
+		if (acts[i].kind == ACT_LEVER || acts[i].kind == ACT_PUZZLE_LEVER)
+			game_log("lootlist: lever %08x at %.1f %.1f %.1f", (unsigned)acts[i].ref, acts[i].centre[0], acts[i].centre[1],
+			         acts[i].centre[2]);
+}
+
 int activators_pull_near(const float pos[3], float radius) { // (testing: the lever or chain nearest, pulled)
 	int best = -1;
 	float best_d = radius;

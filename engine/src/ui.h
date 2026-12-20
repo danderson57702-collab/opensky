@@ -22,10 +22,31 @@ void ui_set_subtitles(int on);
 // NULL title closes it. Drawn over a dimmed screen.
 void ui_menu(const char *title, const char *const *items, int count, int selected);
 void ui_menu_note(const char *text);
+// (after ui_menu, over the dark backdrop: the buttons along the bottom - "X:Select|O:Back" - and a shout's words, drawn
+// large in the dragons' letters)
+void ui_menu_hints(const char *hints);
+void ui_menu_runes(const char *words);
+void ui_menu_tabs(const char *tabs, int selected); // ("Gameplay|Controls|...": Skyrim's tabs under the heading)
+// The pause menu's side panel (the A + B look): with it, ui_menu's list is drawn down the left under a heading in Skyrim's
+// lettering, your level and bars on the right (you in the middle: main.c's still), the controls ("X Select|O Back") and
+// status along the bottom; NULL: the plain panel
+typedef struct {
+	int level;
+	float progress; // (toward the next level, 0..1)
+	const char *place, *hints, *status;
+} UiPause;
+void ui_pause(const UiPause *view);
+// The menus' dark backdrop (main.c: the world not drawn behind a menu): drawn first in the frame, under you or an item;
+// kind 1 with a glow where you stand
+void ui_draw_backdrop(int kind);
+void ui_backdrop(int on);
 void ui_set_prompt_button(const char *glyph); // (the "(O)" before a prompt: the Activate button as mapped) // (after ui_menu: a line or three under its list - a shout's, a skill's description)
 // The title screen behind the menu (on: black, the game's name over it, the menu's items
 // below without a panel), or not
+// The title page: 0 off, 1 its menu, 2 before it ("press any button")
 void ui_title(int on);
+// Skyrim's own words for a menu key ("$CONTINUE"), from the user's interface strings; else fallback
+const char *ui_word(const char *key, const char *fallback);
 // The opening's title card over its black (the game's name from pack title.txt), 0 hidden .. 1
 // The opening's cards, one at a time mid-screen: 1 the studio (the user's own files), 2 "Presents", 3 the line over the
 // game's name, 4 the name; 0: none
@@ -41,6 +62,7 @@ void ui_title_note(const char *text, int warning);
 void ui_tween(int on);
 // The health / magicka / stamina bars (fractions 0..1) and how visible they are (0: hidden)
 // The HUD bars (0..1 each): breath is shown above them while it's below 1
+void ui_charges(float left, float right); // enchanted weapons' charge by the bars (0..1; <0: none in that hand)
 void ui_vitals(float health, float magicka, float stamina, float breath, float alpha);
 // A short message top left ("Game saved") for `seconds`
 // Skyrim's inventory: categories down the left, the items in the middle, the selected
@@ -173,6 +195,7 @@ void ui_notice_sound(const char *text, float seconds, const char *sound); // (it
 // The loading screen, over a full fade: the place's name, a turning mark and "Loading" (seconds:
 // how long it's been up, for the turning); NULL or "" to take it away
 void ui_loading(const char *place, float seconds);
+int ui_loading_shown(float *t); // (the loading screen up: its time so far)
 // The performance readout's lines (perf.c), top left over everything; 0 lines: hidden
 void ui_perf(const char lines[][64], int n);
 void ui_draw(void);

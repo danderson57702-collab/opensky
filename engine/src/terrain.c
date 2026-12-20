@@ -7,9 +7,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <vitaGL.h>
+#include <psp2/io/fcntl.h>
 #include <psp2/kernel/clib.h>
 
 #include "atmosphere.h"
+#include "gxmnative.h"
 #include "lighting.h"
 #include "shader.h"
 #include "sktex.h"
@@ -638,4 +640,48 @@ int terrain_height_at(float x, float z, float *out) {
 	*out = a >= b ? h00 + a * (h10 - h00) + b * (h11 - h10)
 	              : h00 + b * (h01 - h00) + a * (h11 - h01);
 	return 1;
+}
+
+// --- The area dump (autotest "drawlist", for tools/gxmtest) -------------------------------------------------------
+void terrain_dump_rings(int32_t rings[3], char *world, int world_size) {
+	rings[0] = TERRAIN_FULL_RADIUS, rings[1] = lod_radius, rings[2] = far_radius;
+	snprintf(world, world_size, "%s", world_name);
+}
+
+// Each loaded cell: "TERR", size, cx, cy, water (metres, NAN none), vertex count, its colour map's name (the pack's
+// terrain/<world>_<x>_<y>), then its full grid and skirts as the GPU has them (TerrainVertex, 32 bytes)
+unsigned terrain_dump_area(SceUID fd, int *cells) {
+	struct {
+		uint32_t tag, size;
+		int32_t cx, cy;
+		float water;
+		uint32_t vcount;
+		char tex[64];
+	} h;
+	unsigned bytes = 0;
+	*cells = 0;
+	for (int i = 0; i < MAX_SLOTS; i++) {
+		const Cell *c = &slots[i];
+		if (!c->used || c->absent || c->loading || !c->vbo)
+			continue;
+		memset(&h, 0, sizeof(h));
+		memcpy(&h.tag, "TERR", 4);
+		h.size = sizeof(h) + CELL_VERTS * sizeof(TerrainVertex);
+		h.cx = c->cx, h.cy = c->cy, h.water = c->water, h.vcount = CELL_VERTS;
+		snprintf(h.tex, sizeof(h.tex), "terrain/%s_%d_%d", world_name, c->cx, c->cy);
+		glBindBuffer(GL_ARRAY_BUFFER, c->vbo);
+		const void *v = glMapBuffer(GL_ARRAY_BUFFER, GL_READ_ONLY);
+		if (v) {
+			sceIoWrite(fd, &h, sizeof(h));
+			sceIoWrite(fd, v, CELL_VERTS * sizeof(TerrainVertex));
+			glUnmapBuffer(GL_ARRAY_BUFFER);
+			bytes += h.size, (*cells)++;
+		}
+	}
+	glBindBuffer(GL_ARRAY_BUFFER, 0);
+	return bytes;
+}
+
+void terrain_export_program(void) {
+	gxn_export_program("terrain", atmosphere_cg(0), TERRAIN_VS, TERRAIN_FS);
 }

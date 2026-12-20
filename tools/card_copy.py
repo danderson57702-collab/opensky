@@ -3,10 +3,13 @@
 openrsync hung on the card mid-file, Oct 2026): each written beside its place, then put in place.
    tools/card_copy.py PACK CARD_DATA_DIR"""
 import os, sys, shutil, time
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "converter"))
+from pack_archives import FOLDERS  # (folders the Vita reads from their .skpak alone: their loose files stay off the card)
 src, dst = sys.argv[1], sys.argv[2]
+archived = {f for f in FOLDERS if os.path.exists(os.path.join(src, f + ".skpak"))}
 todo = []
 for root, dirs, files in os.walk(src):
-    dirs[:] = [d for d in dirs if d != "saves"]
+    dirs[:] = [d for d in dirs if d != "saves" and not (root == src and d in archived)]
     for f in files:
         if f == "autotest.txt" or f.startswith("._") or f.startswith("sklt_") or f.startswith("opensky_"):
             continue

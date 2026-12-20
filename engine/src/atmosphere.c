@@ -4,6 +4,7 @@
 #include <string.h>
 #include <psp2/kernel/clib.h>
 
+#include "gxmnative.h"
 #include "lighting.h"
 #include "shader.h"
 
@@ -62,8 +63,18 @@ int atmosphere_variant(void) {
 	return 0;
 }
 
+static float edge_start; static int edge_ranged; // (atmosphere_set_edge_range's: else the usual short fade before the edge)
+
 void atmosphere_set_edge(float edge_end_m) {
 	edge_end = edge_end_m;
+	edge_ranged = 0;
+}
+
+// The haze rising evenly from start to end (start may be behind you: some haze from the first metre) - the far
+// skyline's, so its land and peaks come out pale in the haze rather than dark shapes against it
+void atmosphere_set_edge_range(float start_m, float end_m) {
+	edge_end = end_m;
+	edge_start = start_m, edge_ranged = 1;
 }
 
 void atmosphere_init(float edge_end_m) {
@@ -108,11 +119,6 @@ void atmosphere_set_torch(const float pos[3], float reach_m, const float rgb[3])
 	memcpy(torch_rgb, rgb, sizeof(torch_rgb));
 }
 
-static void apply_torch(const AtmoUniforms *u) {
-	glUniform4f(u->torch, torch_pos[0], torch_pos[1], torch_pos[2], torch_inv_reach);
-	glUniform3fv(u->torch_color, 1, torch_rgb);
-}
-
 static int indoors;
 static float in_fog[3], in_near, in_far;
 
@@ -150,53 +156,61 @@ void atmosphere_set_clear(int on) {
 	clear_air = on;
 }
 
-void atmosphere_apply(const AtmoUniforms *u) {
+// This frame's atmosphere, as numbers (the GL programs' uniforms, and the native programs' - gxmnative.c)
+void atmosphere_values(AtmoValues *v) {
 	const SkyState *sky = lighting_sky();
-	apply_torch(u);
+	memcpy(v->torch, torch_pos, sizeof(torch_pos)), v->torch[3] = torch_inv_reach;
+	memcpy(v->torch_color, torch_rgb, sizeof(torch_rgb));
+	memcpy(v->cam, cam, sizeof(cam));
+	static const float up[3] = {0.0f, 1.0f, 0.0f}, no_glow[4] = {0.0f, 0.0f, 0.0f, 1.0f}, white[3] = {1.0f, 1.0f, 1.0f};
+	memcpy(v->sun_dir, up, sizeof(up)), memcpy(v->sun_glow, no_glow, sizeof(no_glow));
+	memcpy(v->light_tint, white, sizeof(white));
+	memset(v->fog, 0, sizeof(v->fog));
 	if (clear_air) { // (no fog at all: menus' 3D scenes)
-		glUniform3f(u->cam, cam[0], cam[1], cam[2]);
-		glUniform4f(u->fog, 0.0f, 0.0f, 0.0f, 0.0f);
-		glUniform2f(u->edge, 1e6f, 2e6f);
-		glUniform3f(u->haze, 0.0f, 0.0f, 0.0f);
-		glUniform3f(u->sun_dir, 0.0f, 1.0f, 0.0f);
-		glUniform4f(u->sun_glow, 0.0f, 0.0f, 0.0f, 1.0f);
-		glUniform3f(u->light_tint, 1.0f, 1.0f, 1.0f);
+		v->edge[0] = 1e6f, v->edge[1] = 2e6f;
+		memset(v->haze, 0, sizeof(v->haze));
 		return;
 	}
 	float water_fog[3];
 	if (atmosphere_underwater_fog(water_fog)) {
-		glUniform3f(u->cam, cam[0], cam[1], cam[2]);
-		glUniform4f(u->fog, 1.6f / WATER_FOG_FAR_M, 0.0f, 0.0f, 0.0f);
-		glUniform2f(u->edge, WATER_FOG_FAR_M * 0.7f, WATER_FOG_FAR_M);
-		glUniform3fv(u->haze, 1, water_fog);
-		glUniform3f(u->sun_dir, 0.0f, 1.0f, 0.0f);
-		glUniform4f(u->sun_glow, 0.0f, 0.0f, 0.0f, 1.0f);
-		glUniform3f(u->light_tint, sky->tint[0] * WATER_FILTER[0], sky->tint[1] * WATER_FILTER[1],
-		            sky->tint[2] * WATER_FILTER[2]);
+		v->fog[0] = 1.6f / WATER_FOG_FAR_M;
+		v->edge[0] = WATER_FOG_FAR_M * 0.7f, v->edge[1] = WATER_FOG_FAR_M;
+		memcpy(v->haze, water_fog, sizeof(water_fog));
+		for (int i = 0; i < 3; i++)
+			v->light_tint[i] = sky->tint[i] * WATER_FILTER[i];
 		return;
 	}
 	if (indoors) {
 		// Uniform density (no height falloff) that is ~60% at the far distance, then the
 		// edge fade finishes it
-		glUniform3f(u->cam, cam[0], cam[1], cam[2]);
-		glUniform4f(u->fog, 0.9f / in_far, 0.0f, 0.0f, 0.0f);
-		glUniform2f(u->edge, in_near + (in_far - in_near) * 0.6f, in_far);
-		glUniform3fv(u->haze, 1, in_fog);
-		glUniform3f(u->sun_dir, 0.0f, 1.0f, 0.0f);
-		glUniform4f(u->sun_glow, 0.0f, 0.0f, 0.0f, 1.0f);
-		glUniform3f(u->light_tint, 1.0f, 1.0f, 1.0f);
+		v->fog[0] = 0.9f / in_far;
+		v->edge[0] = in_near + (in_far - in_near) * 0.6f, v->edge[1] = in_far;
+		memcpy(v->haze, in_fog, sizeof(in_fog));
 		return;
 	}
-	glUniform3f(u->cam, cam[0], cam[1], cam[2]);
-	glUniform4f(u->fog, FOG_DENSITY * fog_mult, 1.0f / FOG_SCALE_HEIGHT, FOG_BASE_Y, 0.0f);
+	v->fog[0] = FOG_DENSITY * fog_mult, v->fog[1] = 1.0f / FOG_SCALE_HEIGHT, v->fog[2] = FOG_BASE_Y;
 	// (the fade's last stretch only: with a short view (Ultra Low, 120 m) a 90 m fade began 30 m
 	// out and left everything half sky-coloured - mammoths and rocks seemed see-through)
 	const float fade = fminf(EDGE_FADE_M, edge_end * 0.25f);
-	glUniform2f(u->edge, edge_end - fade, edge_end);
-	glUniform3fv(u->haze, 1, sky->haze);
-	glUniform3fv(u->sun_dir, 1, sky->glow_dir);
-	glUniform4fv(u->sun_glow, 1, sky->glow);
-	glUniform3fv(u->light_tint, 1, sky->tint);
+	v->edge[0] = edge_ranged ? edge_start : edge_end - fade, v->edge[1] = edge_end;
+	memcpy(v->haze, sky->haze, sizeof(v->haze));
+	memcpy(v->sun_dir, sky->glow_dir, sizeof(v->sun_dir));
+	memcpy(v->sun_glow, sky->glow, sizeof(v->sun_glow));
+	memcpy(v->light_tint, sky->tint, sizeof(v->light_tint));
+}
+
+void atmosphere_apply(const AtmoUniforms *u) {
+	AtmoValues v;
+	atmosphere_values(&v);
+	glUniform4fv(u->torch, 1, v.torch);
+	glUniform3fv(u->torch_color, 1, v.torch_color);
+	glUniform3fv(u->cam, 1, v.cam);
+	glUniform4fv(u->fog, 1, v.fog);
+	glUniform2fv(u->edge, 1, v.edge);
+	glUniform3fv(u->haze, 1, v.haze);
+	glUniform3fv(u->sun_dir, 1, v.sun_dir);
+	glUniform4fv(u->sun_glow, 1, v.sun_glow);
+	glUniform3fv(u->light_tint, 1, v.light_tint);
 }
 
 void atmosphere_haze(float out[3]) {
@@ -268,4 +282,8 @@ void atmosphere_draw_sky(float yaw_deg, float pitch_deg, float fov_y_deg, float 
 
 void atmosphere_set_weather_fog(float density_mult) {
 	fog_mult = density_mult < 0.2f ? 0.2f : density_mult;
+}
+
+void atmosphere_export_sky_program(void) {
+	gxn_export_program("sky", "", SKY_VS, SKY_FS);
 }

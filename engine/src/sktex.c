@@ -1,3 +1,5 @@
+#include "mainthread.h"
+#include "gamelog.h"
 #include "sktex.h"
 #include "fileio.h"
 
@@ -108,6 +110,11 @@ GLuint sktex_load_lod(const char *path, int max_dim) {
 }
 
 GLuint sktex_upload(const void *data, long size, int max_dim, const char *path) {
+	if (!mainthread_is()) { // (a guard: the second core's world turn hands its GPU work over - this one wasn't)
+		static int told;
+		if (told++ < 5)
+			game_log("world: a texture (%s) read in off the main thread", path ? path : "?");
+	}
 	const uint8_t *buf = data;
 	const SktexHeader *h = (const SktexHeader *)buf;
 	if (size < (long)sizeof(*h) || memcmp(h->magic, "SKTX", 4) || h->version != SKTX_VERSION ||
@@ -115,11 +122,37 @@ GLuint sktex_upload(const void *data, long size, int max_dim, const char *path) 
 		sceClibPrintf("sktex: bad header in %s\n", path);
 		return 0;
 	}
-	GLenum gl_format = h->format == SKTX_DXT1 ? GL_COMPRESSED_RGB_S3TC_DXT1_EXT
-	                                          : GL_COMPRESSED_RGBA_S3TC_DXT5_EXT;
 
 	GLuint tex;
 	glGenTextures(1, &tex);
+	if (!sktex_upload_into(tex, data, size, max_dim, path)) {
+		glDeleteTextures(1, &tex);
+		return 0;
+	}
+	return tex;
+}
+
+int sktex_info(const void *data, long size, int *dim, int *far, int *dxt5) {
+	const SktexHeader *h = data;
+	if (size < (long)sizeof(*h) || memcmp(h->magic, "SKTX", 4) || h->version != SKTX_VERSION)
+		return 0;
+	*dim = h->width > h->height ? h->width : h->height, *far = h->reserved, *dxt5 = h->format == SKTX_DXT5;
+	return 1;
+}
+
+int sktex_upload_into(GLuint tex, const void *data, long size, int max_dim, const char *path) {
+	const uint8_t *buf = data;
+	const SktexHeader *h = (const SktexHeader *)buf;
+	if (!buf || size < (long)sizeof(*h) || memcmp(h->magic, "SKTX", 4) || h->version != SKTX_VERSION ||
+	    (h->format != SKTX_DXT1 && h->format != SKTX_DXT5) || !h->width || !h->height || h->width > 4096 || h->height > 4096) {
+		// (a raised texture's read came back wrong - a card on the Vita crashed here reading past one, Dec 19: left as it was)
+		static int told;
+		if (told++ < 5)
+			game_log("sktex: bad data for %s (%ld bytes): left as it was", path ? path : "?", size);
+		return 0;
+	}
+	GLenum gl_format = h->format == SKTX_DXT1 ? GL_COMPRESSED_RGB_S3TC_DXT1_EXT
+	                                          : GL_COMPRESSED_RGBA_S3TC_DXT5_EXT;
 	glBindTexture(GL_TEXTURE_2D, tex);
 
 	// Validate and index every mip level first
@@ -130,11 +163,11 @@ GLuint sktex_upload(const void *data, long size, int max_dim, const char *path) 
 	int level;
 	for (level = 0; level < h->mip_count && level < MAX_MIPS; level++) {
 		uint32_t mip_size;
-		if (p + 4 > end)
+		if (end - p < 4)
 			break;
 		memcpy(&mip_size, p, 4);
 		p += 4;
-		if (p + mip_size > end)
+		if (mip_size > (uint32_t)(end - p)) // (not p + mip_size: a wrong size wrapped the pointer round and passed)
 			break;
 		mips[level].data = p;
 		mips[level].size = mip_size;
@@ -166,7 +199,7 @@ GLuint sktex_upload(const void *data, long size, int max_dim, const char *path) 
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
-	return tex;
+	return level > 0;
 }
 
 GLuint sktex_white(void) {

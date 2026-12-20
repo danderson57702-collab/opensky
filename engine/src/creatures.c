@@ -1,4 +1,5 @@
 #include "creatures.h"
+#include "bodyart.h"
 #include "interior.h"
 #include "crime.h"
 
@@ -17,6 +18,7 @@
 #include "actors.h"
 #include "aim.h"
 #include "collision.h"
+#include "fxmodel.h"
 #include "fileio.h"
 #include "items.h"
 #include "navmesh.h"
@@ -28,6 +30,8 @@
 #include "lighting.h"
 #include "terrain.h"
 #include "gametext.h"
+
+static int spell_art = -1; // (the next spells' art on those they take: their hit art, magicfx - bodyart.c)
 
 #define MAX_KINDS 512 // (the pack has ~260: people, beasts, dragons)
 #define MAX_SPAWNS 8192 // (the pack's ~3400 - more as the map grows - and dragons met at random)
@@ -97,6 +101,14 @@ static uint32_t challenger_ref; // (the one a quest has challenge you first - th
 #define MAGE_SUMMON_M 25.0f    // a conjurer calls its atronach once you're this near, in a fight
 #define MAGE_HEAL_BELOW 0.4f   // a mage heals itself below this share of its health...
 #define MAGE_HEAL_EVERY_S 8.0f // ... at most this often
+#define MAGE_SELF_S 60.0f      // its flesh spell and cloak last (Skyrim's Oakflesh, its cloaks: 60 s), cast as a fight starts
+#define MAGE_WARD_M 30.0f      // it raises its ward against your aimed spell within this...
+#define MAGE_WARD_HOLD_S 1.2f  // ... holding it this long after you stop
+#define MAGE_WARD_AGAIN_S 6.0f // ... and broken, raises it again no sooner
+#define MAGE_STREAM_S 2.5f     // a stream held on you this long (then a breath: CAST_EVERY_S)
+#define MAGE_STREAM_WINDUP_S 0.45f // ... after its hands come up
+#define MAGE_HANDS_M 45.0f     // its spells in its hands drawn within (Skyrim's casting art)
+#define MAGE_CLOAK_M 2.5f      // its cloak burns you within (Skyrim's: melee range - as yours, magic.c)
 #define SIGHT_COS -0.2f     // what's in front of it: within about 100 degrees of where it faces
 #define NOTICE_S 1.4f       // seen in the open close by, noticed after this (Skyrim's detection
                             //  grows over time: farther, darker, sneaking take longer)
@@ -128,7 +140,8 @@ static uint32_t challenger_ref; // (the one a quest has challenge you first - th
 #define ARVEL_CALLS_M 40.0f    // Arvel in the web calls for help this near
 #define BODY_RAY_UP_M 0.9f     // a body's floor: looked for from this far over where it was...
 #define BODY_RAY_DOWN_M 2.5f   // ... to this far under
-#define BODY_SINK_OK_M 0.06f   // ... and none of it lower in it than this
+#define BODY_SINK_OK_M 0.15f   // ... and none of it lower in it than this (a stone or a root under a wolf's middle: it
+                               // lay propped a hand's width over the hillside on it)
 #define KNOCK_DOWN_S 2.2f      // knocked down: lying this long before getting up
 #define KNOCK_RISE_S 0.8f
 #define SLOW_MULT 0.5f         // slowed: this fast
@@ -139,6 +152,8 @@ static uint32_t challenger_ref; // (the one a quest has challenge you first - th
 #define UNREACH_BACK_S 4.0f    // no way to you this long: it backs off to its post (Skyrim's unable-to-reach)
 
 enum { IDLE, WANDER, CHASE, ATTACK, SHOOT, FLEE, FLINCH, DEAD, AMBUSH, ALERT, KNOCKED, DRAGON, ARREST, RISE, SHOUT };
+#define KEEP_ALLY_S 3600.0f // (the keep's soldiers on your side: with you till the escape's over)
+static int opening_side; // (the keep: 1 with Ralof, 2 with Hadvar; 0 the opening's over or not begun)
 enum { F_PERSON = 1, F_ARCHER = 2, F_UNDEAD = 4, F_NO_DEATH_CLIP = 8, F_WATER = 16, F_UPRIGHT = 32, F_DRAGON = 64,
        F_REMAINS = 128, F_GUARD = 256 };
 #define ARREST_SEE_M 20.0f    // a guard after you: comes when it sees you this near
@@ -157,6 +172,8 @@ typedef struct {
 	float scale;               // drawn this much bigger than its skeleton (its clips' pace too)
 	char voice[24];            // people: their voice type (grunts: "v_<voice>_hit"...), "" none
 	int breath_element;        // dragons (G lines): ELEMENT_FIRE / ELEMENT_FROST, its breath a second,
+	float fly[8];              // a dragon's flight (its combat style's, Skyrim's CSFL): hover, dive bomb, ground attack
+	int has_fly;               //  chances, hover time, ground attack time, perch chance and time, flying attack chance
 	float breath_dps;          //  its level (random ones are picked by the player's), the kind
 	int dragon_level, bones;   //  drawn where it died (its skeleton; -1 none)
 	int shouts;                // (U lines) the shouts it knows: SH_FORCE, SH_FROST, SH_FIRE, SH_DISARM
@@ -164,7 +181,16 @@ typedef struct {
 	float mage_damage, mage_area; // ... its damage and burst (m: a Fireball's)
 	char mage_summon[24];      // ... the creature its conjuration calls ("" none)
 	float mage_heal;           // ... its healing on itself
+	// ... its spells' keys (their look: magicfx/spells.txt - "" none): its bolt (held: a stream - Flames,
+	// Sparks), its healing, its ward, its flesh spell (Oakflesh: armour) and cloak (a second's harm), with
+	// their strength, and whether it dual casts (Skyrim's Destruction Dual Casting perk)
+	char mage_bolt[24], mage_heal_key[24], mage_ward[24], mage_flesh[24], mage_cloak[24];
+	float mage_flesh_mag, mage_cloak_mag, mage_ward_mag;
+	float mage_reach;          // ... its spell's reach (m; Skyrim's projectile's range - a stream's: Flames 11, Sparks 14.6)
+	int mage_held, mage_dual;
 	int hold;                  // a guard's (W lines): its hold (crime.h), -1
+	int has_body;              // (B lines) a dragon's body: a line along its spine, model space - z from, z to, x -
+	float body[4];             //  and its thickness: blocked and struck against that, not radius (its wingspan's)
 } Kind;
 
 typedef struct {
@@ -210,6 +236,7 @@ typedef struct {
 	int ally;             // yours (a summons, the dead raised): at your enemies, not at you
 	float ally_left;      // ... for this long
 	float ally_boost;     // ... striking harder for this long (Courage, Rally)
+	int leave_fx;         // (a summons going: its portal, round it - gone at the portal's mark)
 	float soul_left;      // Soul Trap on it: dying within this, its soul's taken
 	int held;             // caught fast (Arvel the Swift in the spider's web): no fight in it till it's cut down
 	float held_said;      // ... its pleas: seconds till the next
@@ -245,10 +272,18 @@ typedef struct {
 	int disguise_fooled;  // ... fooled by it (at peace while you're far enough off); -1 not looked yet
 	const char *name;     // a quest's own name for it (Sahloknir), NULL: its kind's
 	int summoned;         // a mage: its conjuration called, this fight
+	int self_cast;        // ... its flesh spell and cloak cast, this fight
+	float flesh_left, cloak_left; // ... on it this much longer (s)
+	float ward_left, ward_taken;  // ... its ward up this much longer, and what it has stopped (it breaks past its strength)
+	float ward_cd;        // ... raised again no sooner
+	int hand_fx[2], hand_eff[2]; // ... the spells in its hands (left, right): their casting art (fxmodel handles), effects
+	float hand_cast;      // ... its cast shown (mCast) this much longer
+	float stream_t;       // ... its stream (Flames, Frostbite, Sparks) held on this much longer
 	int conjured;         // ... the one it called (Oblivion Binding banishes it)
 	float heal_t;         // ... healing itself again after this
 	float floor_share;    // a quest's: it can't be brought lower than this share of its health (Alduin on the mountain)
 	int killmoved;        // dead by a killmove: its clip is Skyrim's paired victim's (held at its end), not its death
+	int rag;              // a person's body: 1 to go to its ragdoll (actors.c) as it falls, 2 gone to it
 	float km_from[2], km_to[2], km_u; // (and eased to its place by the killer over a few frames: not snapped)
 	float km_heading_from;
 	float dtime, speed, climb, bank, pitch_now, roar_t, flap_t, breath_t, burn_t, fx_t;
@@ -403,16 +438,37 @@ void creatures_init(const char *pack_dir) {
 					kinds[k].mage_damage = (float)atof(f[3]), kinds[k].mage_area = (float)atof(f[4]);
 					snprintf(kinds[k].mage_summon, sizeof(kinds[k].mage_summon), "%s", strcmp(f[5], "-") ? f[5] : "");
 					kinds[k].mage_heal = (float)atof(f[6]);
+					if (n >= 16) { // (its spells' keys: their look)
+						char *keys[5] = {kinds[k].mage_bolt, kinds[k].mage_heal_key, kinds[k].mage_ward, kinds[k].mage_flesh,
+						                 kinds[k].mage_cloak};
+						const int at[5] = {7, 8, 9, 10, 12};
+						for (int q = 0; q < 5; q++)
+							snprintf(keys[q], 24, "%s", strcmp(f[at[q]], "-") ? f[at[q]] : "");
+						kinds[k].mage_flesh_mag = (float)atof(f[11]), kinds[k].mage_cloak_mag = (float)atof(f[13]);
+						kinds[k].mage_dual = atoi(f[14]), kinds[k].mage_held = atoi(f[15]);
+						kinds[k].mage_ward_mag = n >= 17 ? (float)atof(f[16]) : 0.0f;
+						kinds[k].mage_reach = n >= 18 ? (float)atof(f[17]) : 0.0f;
+					}
 				}
 		} else if (f[0][0] == 'U' && n >= 3) { // the shouts it knows (a draugr boss's)
 			for (int k = 0; k < kind_count; k++)
 				if (!strcmp(kinds[k].name, f[1]))
 					kinds[k].shouts = atoi(f[2]);
+		} else if (f[0][0] == 'B' && n >= 6) { // a dragon's body line (its skeleton's trunk, Skyrim's capsules)
+			for (int i = 0; i < kind_count; i++)
+				if (!strcmp(kinds[i].name, f[1])) {
+					for (int k = 0; k < 4; k++)
+						kinds[i].body[k] = (float)atof(f[2 + k]);
+					kinds[i].has_body = 1;
+				}
 		} else if (f[0][0] == 'G' && n >= 6) { // a dragon's breath, level and bones
 			for (int k = 0; k < kind_count; k++)
 				if (!strcmp(kinds[k].name, f[1])) {
 					kinds[k].breath_element = atoi(f[2]) == 2 ? ELEMENT_FROST : ELEMENT_FIRE;
 					kinds[k].breath_dps = (float)atof(f[3]), kinds[k].dragon_level = atoi(f[4]);
+					kinds[k].has_fly = n >= 14;
+					for (int q = 0; q < 8 && 6 + q < n; q++)
+						kinds[k].fly[q] = (float)atof(f[6 + q]);
 					kinds[k].bones = -1;
 					for (int b = 0; b < kind_count; b++)
 						if (!strcmp(kinds[b].name, f[5]))
@@ -586,7 +642,7 @@ static int step_to(Creature *c, float nx, float nz) {
 	if (c->on_nav) {
 		NavRef ref = c->nav;
 		float h;
-		if ((navmesh_track(&ref, nx, nz, &h) || navmesh_locate_level(nx, c->pos[1], nz, 1.0f, &ref, &h)) &&
+		if ((navmesh_track(&ref, nx, c->pos[1], nz, &h) || navmesh_locate_level(nx, c->pos[1], nz, 1.0f, &ref, &h)) &&
 		    fabsf(h - c->pos[1]) < 1.2f) { // (across a step's edge the walk finds the floor again)
 			c->nav = ref, c->pos[0] = nx, c->pos[2] = nz, c->pos[1] = h;
 			return 1;
@@ -737,6 +793,10 @@ static void wake(int s) {
 	c->parley = 0, c->parley_go = 0.0f, c->disguise_t = 0.0f, c->disguise_fooled = -1;
 	c->state = sp->ambush ? AMBUSH : IDLE, c->timer = 2.0f + frand() * 4.0f;
 	c->hand_to_hand = sp->side == 1 || sp->side == 2;
+	if ((sp->side == 1 || sp->side == 2) && opening_side && sp->side != opening_side) // (your side's, in the keep: with
+		c->ally = 1, c->ally_left = KEEP_ALLY_S, c->hostile = 0; //  you - Ralof's Stormcloaks a tester missed; Hadvar's Imperials)
+	if ((sp->side == 1 || sp->side == 2) && opening_side)
+		game_log("creatures: the keep's %s %s", kinds[sp->kind].title, c->ally ? "with you" : "against you");
 	if (sp->ambush == 5 || !strcmp(kinds[sp->kind].title, T_NPC_00039646_FULL0)) { // (Bleak Falls Barrow: in the web with the Golden Claw)
 		c->held = 1, c->hostile = 0, c->aware = 0.0f, c->state = IDLE;
 		memcpy(c->pos, sp->pos, sizeof(c->pos)); // (where Skyrim's web holds him: off the floor)
@@ -770,6 +830,9 @@ static void sleep_creature(int i) {
 		spawns[c->spawn].kind = -1;
 	if (target == i)
 		target = -1;
+	for (int h = 0; h < 2; h++) // (a mage's spells in its hands: gone with it)
+		if (c->hand_fx[h])
+			fxm_kill(c->hand_fx[h]), c->hand_fx[h] = 0;
 	c->used = 0;
 }
 
@@ -794,27 +857,52 @@ void creatures_take_block(float out[2]) {
 	player_block[0] = player_block[1] = 0.0f;
 }
 
-// They don't stand in each other, nor in the player: pushed apart (the player, out of them)
+// The nearest point of its body to (px, pz), in the world (its centre for a creature without a body line), and the
+// distance at which it's touched there: a dragon is a line along its spine with its trunk's thickness, not a disc as
+// wide as its wings (8.4 m: a tester was stopped well short of one and struck it from there)
+static float body_near(const Creature *c, float px, float pz, float at[2]) {
+	const Kind *k = &kinds[c->kind];
+	if (!k->has_body) {
+		at[0] = c->pos[0], at[1] = c->pos[2];
+		return k->radius;
+	}
+	const float s = k->scale, ch = cosf(c->heading), sh = sinf(c->heading);
+	const float dx = px - c->pos[0], dz = pz - c->pos[2];
+	const float lz = sh * dx + ch * dz; // (model space: forward is -z)
+	const float z = fminf(fmaxf(lz, k->body[0] * s), k->body[1] * s), x = k->body[2] * s;
+	at[0] = c->pos[0] + ch * x + sh * z, at[1] = c->pos[2] - sh * x + ch * z;
+	return k->body[3] * s;
+}
+
+// Friends fighting beside you (a follower: followers.c's slot 0) - where they are, the harm done them, and how far
+// they're pushed out of the bodies of those about them this turn
+#define MAX_FRIENDS 8
+static float friend_at[MAX_FRIENDS][3], friend_hurt[MAX_FRIENDS], friend_block[MAX_FRIENDS][2];
+static int friend_on[MAX_FRIENDS];
+
+// They don't stand in each other, nor in the player, nor in a friend: pushed apart (the player and friends, out of them)
 static void keep_apart(const float player[3]) {
 	for (int i = 0; i < MAX_LIVE; i++) {
 		Creature *a = &live[i];
 		if (!a->used || a->state == DEAD || a->state == AMBUSH || a->state == RISE)
 			continue;
-		const float ra = kinds[a->kind].radius;
+		const float ra = kinds[a->kind].has_body ? kinds[a->kind].body[3] * kinds[a->kind].scale : kinds[a->kind].radius;
 		for (int j = i + 1; j < MAX_LIVE; j++) {
 			Creature *b = &live[j];
 			if (!b->used || b->state == DEAD || b->state == AMBUSH || b->state == RISE)
 				continue;
 			const float dx = b->pos[0] - a->pos[0], dz = b->pos[2] - a->pos[2], d = hypotf(dx, dz);
-			const float want = (ra + kinds[b->kind].radius) * 1.1f;
+			const float want = (ra + (kinds[b->kind].has_body ? kinds[b->kind].body[3] * kinds[b->kind].scale : kinds[b->kind].radius)) * 1.1f;
 			if (d >= want || fabsf(a->pos[1] - b->pos[1]) > 2.0f)
 				continue;
 			const float push = (want - d) * 0.5f, ux = d > 0.01f ? dx / d : 1.0f, uz = d > 0.01f ? dz / d : 0.0f;
 			step_to(a, a->pos[0] - ux * push, a->pos[2] - uz * push);
 			step_to(b, b->pos[0] + ux * push, b->pos[2] + uz * push);
 		}
-		const float dx = a->pos[0] - player[0], dz = a->pos[2] - player[2], d = hypotf(dx, dz);
-		const float want = ra + 0.4f;
+		float near[2];
+		const float touch = body_near(a, player[0], player[2], near);
+		const float dx = near[0] - player[0], dz = near[1] - player[2], d = hypotf(dx, dz);
+		const float want = touch + 0.4f;
 		if (d < want && d > 0.01f && fabsf(a->pos[1] - player[1]) < 1.8f) {
 			// (you're stopped by it, as by anyone in Skyrim - you could push a familiar about; a fight's
 			// crowd still gives a little)
@@ -823,6 +911,18 @@ static void keep_apart(const float player[3]) {
 				step_to(a, a->pos[0] + dx / d * over * give, a->pos[2] + dz / d * over * give);
 			player_block[0] -= dx / d * over * (1.0f - give), player_block[1] -= dz / d * over * (1.0f - give);
 		}
+		for (int f = 0; f < MAX_FRIENDS; f++) { // (a follower stopped by it as you are: not in it, not through it)
+			if (!friend_on[f] || fabsf(a->pos[1] - friend_at[f][1]) > 1.8f)
+				continue;
+			const float t = body_near(a, friend_at[f][0], friend_at[f][2], near);
+			const float fx = near[0] - friend_at[f][0], fz = near[1] - friend_at[f][2], fd = hypotf(fx, fz), fw = t + 0.4f;
+			if (fd >= fw || fd < 0.01f)
+				continue;
+			const float give = a->hostile && a->state != IDLE ? 0.3f : 0.0f, over = fw - fd;
+			if (give > 0.0f)
+				step_to(a, a->pos[0] + fx / fd * over * give, a->pos[2] + fz / fd * over * give);
+			friend_block[f][0] -= fx / fd * over * (1.0f - give), friend_block[f][1] -= fz / fd * over * (1.0f - give);
+		}
 	}
 }
 
@@ -830,13 +930,11 @@ static void keep_apart(const float player[3]) {
 static int struck_by_weapon = -2; // the last blow on the player: its weapon kind (-1 claws or teeth), -2 none
 
 static void hurt(int i, float damage, int stagger);
+static const float *you_now; // (the player's feet, this update: a dragon's blow or breath finds you whoever it's after)
 static int cur_victim = -1; // (the one being updated is after: -1 you, else this ally - MAX_LIVE + n: friend n)
 
 // People on your side (your follower, the allies a quest gives you): enemies go for them as for
 // you - where they stand, the harm done them since asked (main / followers.c keep their health)
-#define MAX_FRIENDS 8
-static float friend_at[MAX_FRIENDS][3], friend_hurt[MAX_FRIENDS];
-static int friend_on[MAX_FRIENDS];
 
 void creatures_set_friend(int slot, const float pos[3], int on) {
 	if (slot < 0 || slot >= MAX_FRIENDS)
@@ -844,6 +942,32 @@ void creatures_set_friend(int slot, const float pos[3], int on) {
 	friend_on[slot] = on;
 	if (on)
 		memcpy(friend_at[slot], pos, sizeof(friend_at[slot]));
+}
+
+void creatures_friend_block(int slot, float out[2]) {
+	out[0] = out[1] = 0.0f;
+	if (slot < 0 || slot >= MAX_FRIENDS)
+		return;
+	out[0] = friend_block[slot][0], out[1] = friend_block[slot][1];
+	friend_block[slot][0] = friend_block[slot][1] = 0.0f;
+}
+
+int creatures_nearest_body(const float at[3], float range, float out[3], float *touch) {
+	int best = -1;
+	float best_d = range;
+	for (int i = 0; i < MAX_LIVE; i++) {
+		const Creature *c = &live[i];
+		if (!c->used || c->state == DEAD || c->ally || c->held || !c->hostile || c->state == AMBUSH)
+			continue;
+		const Kind *k = &kinds[c->kind];
+		if (fabsf(c->pos[1] - at[1]) > fmaxf(3.0f, k->height))
+			continue;
+		float near[2];
+		const float t = body_near(c, at[0], at[2], near), d = hypotf(near[0] - at[0], near[1] - at[2]) - t;
+		if (d < best_d)
+			best = i, best_d = d, out[0] = near[0], out[1] = c->pos[1], out[2] = near[1], *touch = t;
+	}
+	return best >= 0;
 }
 
 float creatures_take_friend_damage(int slot) {
@@ -922,12 +1046,14 @@ int creatures_hit_all(const float eye[3], const float dir[3], float reach, float
 		const Creature *c = &live[i];
 		if (!c->used || c->state == DEAD || c->ally)
 			continue;
-		const float d[3] = {c->pos[0] - eye[0], 0.0f, c->pos[2] - eye[2]};
+		float near[2];
+		const float touch = body_near(c, eye[0], eye[2], near); // (a dragon: its body's nearest point, not its middle)
+		const float d[3] = {near[0] - eye[0], 0.0f, near[1] - eye[2]};
 		const float flat = hypotf(d[0], d[2]);
-		if (flat > reach + kinds[c->kind].radius + 0.4f || fabsf(c->pos[1] + 0.9f - eye[1]) > 2.5f)
+		if (flat > reach + touch + 0.4f || fabsf(c->pos[1] + 0.9f - eye[1]) > (kinds[c->kind].has_body ? 4.0f : 2.5f))
 			continue;
 		if ((d[0] * dir[0] + d[2] * dir[2]) / (fmaxf(flat, 0.01f) * fmaxf(hypotf(dir[0], dir[2]), 0.01f)) < cone_cos &&
-		    flat > kinds[c->kind].radius)
+		    flat > touch)
 			continue;
 		hurt(i, damage * player_mult, 1);
 		n++;
@@ -1002,9 +1128,16 @@ static int dragon_fell; // (a dragon killed, since last asked)
 static const char *title_of(const Creature *c);
 static float sneak_melee = 3.0f, sneak_ranged = 2.0f;
 static int sneaking_now, ray_sneaks;
+// (unseen: it hasn't found you - not fully aware, and not fighting you: chasing, striking, shooting or casting at you,
+// flinching from your last blow, shouting, a dragon at you, come to arrest you. An archer drawing on you saw you)
+static int unseen_by(const Creature *c) {
+	return c->aware < 1.0f && c->state != CHASE && c->state != ATTACK && c->state != SHOOT && c->state != FLINCH &&
+	       c->state != SHOUT && c->state != DRAGON && c->state != ARREST;
+}
+
 static float sneak_bonus(int i, float mult) {
 	const Creature *c = &live[i];
-	if (!sneaking_now || mult <= 1.0f || c->aware >= 1.0f || c->state == CHASE || c->state == ATTACK || c->state == SHOUT)
+	if (!sneaking_now || mult <= 1.0f || !unseen_by(c))
 		return 1.0f;
 	char text[48];
 	snprintf(text, sizeof(text), "Sneak attack for %.1fx damage!", mult);
@@ -1057,6 +1190,24 @@ static float body_floor(float x, float z, float y) {
 	return best > -1e8f ? best : y;
 }
 
+// A person's body to its ragdoll: the blow's push (what would have flung it: knock) - or, none, a sag back on its
+// heels - and the floor under it as a slope: five heights about it, a metre out each way
+static void rag_start(Creature *c, const Kind *k) {
+	(void)k;
+	float push[3] = {c->knock[0], 0.6f, c->knock[1]};
+	if (push[0] == 0.0f && push[2] == 0.0f && !c->killmoved)
+		push[0] = sinf(c->heading) * 0.9f, push[2] = cosf(c->heading) * 0.9f; // (over backwards)
+	if (c->killmoved)
+		push[1] = 0.0f;
+	const float y = c->pos[1];
+	const float h0 = body_floor(c->pos[0], c->pos[2], y + 0.3f);
+	const float hx = body_floor(c->pos[0] + 1.0f, c->pos[2], y + 0.3f) - body_floor(c->pos[0] - 1.0f, c->pos[2], y + 0.3f);
+	const float hz = body_floor(c->pos[0], c->pos[2] + 1.0f, y + 0.3f) - body_floor(c->pos[0], c->pos[2] - 1.0f, y + 0.3f);
+	const float ground[3] = {h0, fmaxf(-1.0f, fminf(1.0f, hx * 0.5f)), fmaxf(-1.0f, fminf(1.0f, hz * 0.5f))};
+	actors_beast_ragdoll(c->beast, push, ground);
+	c->knock[0] = c->knock[1] = 0.0f, c->fall = 0.0f, c->rag = 2;
+}
+
 // Laid along the floor where it lies: five points along its length, a line through them, and no part of it
 // under any of them (two points 0.8 m out from its middle: down stairs it floated over the lower steps and
 // sank into the upper; a fall one way lies mostly to that side)
@@ -1078,7 +1229,8 @@ static void body_slope(Creature *c, const Kind *k) {
 	const float hl = body_floor(c->pos[0] - hc * side, c->pos[2] + hs * side, c->pos[1]);
 	const float hr = body_floor(c->pos[0] + hc * side, c->pos[2] - hs * side, c->pos[1]);
 	c->slope_pitch = fmaxf(-0.7f, fminf(0.7f, atanf(slope))); // (ahead lower: nose down - as atan2(ahead - behind) was)
-	c->slope_roll = fmaxf(-0.5f, fminf(0.5f, atan2f(hr - hl, side * 2.0f)));  // (left lower: over left)
+	c->slope_roll = fmaxf(-0.8f, fminf(0.8f, atan2f(hr - hl, side * 2.0f)));  // (left lower: over left - a steep hillside's
+	// fall across it: held to 29 degrees, a body lay level in the air over the slope below)
 	c->pos[1] = mid;
 	c->sloped = 1;
 }
@@ -1138,6 +1290,41 @@ static float dragon_ground(float x, float z, float fallback) {
 	const float top[3] = {x, land + 40.0f, z}, bottom[3] = {x, land - 1.0f, z};
 	const float t = collision_ray_ground(top, bottom);
 	return t < 1.0f ? fmaxf(land, top[1] + (bottom[1] - top[1]) * t) : land;
+}
+
+// A clear place to land near you: tried round you from its own side (angle a, from you), near then further - its
+// whole body's ground the land's own (nothing built there: beside Whiterun it came down on the walls and sank into the
+// stonework, the user's Dec 19), not steep, not water. 0: none (it stays up)
+#define LAND_TRIES 12
+#define LAND_BUILT_M 1.2f  // something this far over the land under its body: a wall, a roof, a rock
+#define LAND_STEEP_M 2.5f  // the land this far up or down across its body: too steep
+static int dragon_landing(const Kind *k, const float player[3], float a, float out[3]) {
+	for (int i = 0; i < LAND_TRIES; i++) {
+		const float turn = (float)((i + 1) / 2) * 0.55f * ((i & 1) ? 1.0f : -1.0f), r = i < LAND_TRIES / 2 ? 18.0f : 25.0f;
+		const float x = player[0] + cosf(a + turn) * r, z = player[2] + sinf(a + turn) * r;
+		float mid;
+		if (!terrain_height_at(x, z, &mid) || mid < -1e5f)
+			continue;
+		float water;
+		if (terrain_water_at(x, z, &water) && water > mid + 0.3f)
+			continue;
+		int ok = 1;
+		for (int j = 0; j <= 6 && ok; j++) { // (its middle, and six points round it)
+			const float ja = (float)j * 1.0472f, jr = j ? k->radius * 0.9f : 0.0f;
+			const float px = x + cosf(ja) * jr, pz = z + sinf(ja) * jr;
+			float land;
+			if (!terrain_height_at(px, pz, &land) || fabsf(land - mid) > LAND_STEEP_M ||
+			    dragon_ground(px, pz, land) - land > LAND_BUILT_M)
+				ok = 0;
+		}
+		if (ok) {
+			out[0] = x, out[1] = mid, out[2] = z;
+			game_log("creatures: a dragon lands at %.0f %.0f %.0f (try %d)", x, mid, z, i);
+			return 1;
+		}
+	}
+	game_log("creatures: no clear place near you for a dragon to land: it stays up");
+	return 0;
 }
 
 // Its mouth: ahead of its middle (the body's length is about its radius / 0.35)
@@ -1219,17 +1406,32 @@ static void dragon_breathe(Creature *c, const float player[3], float dt) {
 		spellfx_wave(mouth, dir, DRAGON_BREATH_M, 0.3f, k->breath_element, 1.0f);
 		c->fx_t = 0.12f;
 	}
-	const float cosang = (d[0] * dir[0] + d[1] * dir[1] + d[2] * dir[2]) / len;
-	if (len < DRAGON_BREATH_M && cosang > DRAGON_BREATH_COS) {
-		// Cover: your head, chest and legs each in the open or not (rocks, walls, a hill)
+	// Whoever's in its breath - you, a follower, the one it's after - each by their cover: head, chest and legs in the
+	// open or not (rocks, walls, a hill)
+	for (int who = -2; who < MAX_FRIENDS; who++) {
+		const float *at = who == -2 ? you_now : who == -1 ? (cur_victim >= 0 && cur_victim < MAX_LIVE ? live[cur_victim].pos : NULL)
+		                                     : friend_on[who] ? friend_at[who] : NULL;
+		if (!at)
+			continue;
+		const float e[3] = {at[0] - mouth[0], at[1] + 1.2f - mouth[1], at[2] - mouth[2]};
+		const float el = sqrtf(e[0] * e[0] + e[1] * e[1] + e[2] * e[2]) + 1e-3f;
+		if (el >= DRAGON_BREATH_M || (e[0] * dir[0] + e[1] * dir[1] + e[2] * dir[2]) / el <= DRAGON_BREATH_COS)
+			continue;
 		int open = 0;
 		for (int p = 0; p < 3; p++) {
-			const float part[3] = {player[0], player[1] + 1.6f - p * 0.65f, player[2]};
+			const float part[3] = {at[0], at[1] + 1.6f - p * 0.65f, at[2]};
 			if (collision_ray(mouth, part) >= 1.0f && !terrain_between(mouth, part))
 				open++;
 		}
-		breath_taken += k->breath_dps * dt * open / 3.0f, breath_element_taken = k->breath_element;
+		const float harm = k->breath_dps * dt * open / 3.0f;
+		if (who == -2)
+			breath_taken += harm, breath_element_taken = k->breath_element;
+		else if (who == -1)
+			hurt_victim(cur_victim, harm, 0);
+		else
+			friend_hurt[who] += harm;
 	}
+	(void)len;
 	if (!c->breath_on) {
 		c->breath_on = 1;
 		sfx_play_at(k->breath_element == ELEMENT_FROST ? "shout_frost_3" : "shout_fire_3", mouth, 250.0f);
@@ -1294,15 +1496,32 @@ float creatures_take_shout(float push[2], int *element, int *disarm) {
 }
 
 // Its blow landing (bite, tail, wing): you within reach on that side of it
+// Its bite (before it), tail (behind) or wing (beside) reaching p
+static int dragon_reaches(const Creature *c, const float p[3], int act) {
+	const Kind *k = &kinds[c->kind];
+	const float dx = p[0] - c->pos[0], dz = p[2] - c->pos[2], dist = hypotf(dx, dz);
+	const float facing = (-sinf(c->heading) * dx - cosf(c->heading) * dz) / fmaxf(dist, 0.01f);
+	const int side_ok = act == ACT_BITE ? facing > 0.4f : act == ACT_TAIL ? facing < -0.3f : fabsf(facing) < 0.7f;
+	return dist < k->reach + k->radius * 0.6f && side_ok && fabsf(p[1] - c->pos[1]) < k->height;
+}
+
 static void dragon_strike(Creature *c, const float player[3], int act) {
 	const Kind *k = &kinds[c->kind];
 	const float dx = player[0] - c->pos[0], dz = player[2] - c->pos[2], dist = hypotf(dx, dz);
 	const float facing = (-sinf(c->heading) * dx - cosf(c->heading) * dz) / fmaxf(dist, 0.01f);
-	const int side_ok = act == ACT_BITE ? facing > 0.4f : act == ACT_TAIL ? facing < -0.3f : fabsf(facing) < 0.7f;
-	if (dist < k->reach + k->radius * 0.6f && side_ok && fabsf(player[1] - c->pos[1]) < k->height) {
-		damage_taken += k->damage * (act == ACT_BITE ? 1.0f : act == ACT_TAIL ? 1.3f : 0.8f);
-		struck_by_weapon = -1;
-	}
+	(void)facing, (void)dist;
+	// (on whoever's there - the one it's after, you, a follower beside: Skyrim's dragon blows strike what they reach)
+	const float harm = k->damage * (act == ACT_BITE ? 1.0f : act == ACT_TAIL ? 1.3f : 0.8f);
+	#define IN_BLOW(p) dragon_reaches(c, (p), act)
+	if (you_now && IN_BLOW(you_now))
+		damage_taken += harm, struck_by_weapon = -1;
+	for (int f = 0; f < MAX_FRIENDS; f++)
+		if (friend_on[f] && IN_BLOW(friend_at[f]))
+			friend_hurt[f] += harm;
+	if (cur_victim >= 0 && cur_victim < MAX_LIVE && IN_BLOW(live[cur_victim].pos))
+		hurt_victim(cur_victim, harm, 1);
+	#undef IN_BLOW
+	(void)player;
 	sfx_play_at(act == ACT_BITE ? "dragon_bite" : act == ACT_TAIL ? "dragon_tail" : "dragon_wing", c->pos, 80.0f);
 }
 
@@ -1417,13 +1636,17 @@ static void dragon_update(int i, float dt, const float player[3]) {
 		play_clip(c, fly_clip(c));
 		if (dist < DRAGON_ORBIT_M * 2.0f && c->dtime > 7.0f + frand() * 3.0f) {
 			const float roll = frand();
-			if (c->passes >= 2 && roll < 0.45f) {
-				// (somewhere near you, on its side of you, to land)
-				const float ux = ax / al, uz = az / al;
-				c->land_at[0] = player[0] + ux * 18.0f, c->land_at[2] = player[2] + uz * 18.0f;
-				c->land_at[1] = dragon_ground(c->land_at[0], c->land_at[2], player[1]);
+			float spot[3];
+			// (as its combat style weighs them - Skyrim's csDragon: ground attack 0.85, hover 0.52, dive bomb 0.36 -
+			// once it's made a pass; without one, as before: down after two passes, now and then)
+			const float wg = k->has_fly ? (c->passes >= 1 ? k->fly[2] : 0.0f) : (c->passes >= 2 ? 0.45f : 0.0f);
+			const float ws = k->has_fly ? k->fly[1] : 0.25f, wh = k->has_fly ? k->fly[0] : 0.3f;
+			const float pick = roll * fmaxf(wg + ws + wh, 0.01f);
+			if (pick < wg && dragon_landing(k, player, atan2f(az, ax), spot)) {
+				// (somewhere clear near you, on its side of you if it can, to land)
+				memcpy(c->land_at, spot, sizeof(spot));
 				dragon_start(c, D_LAND, NULL);
-			} else if (roll < 0.7f) {
+			} else if (pick < wg + ws || wh <= 0.0f) {
 				dragon_start(c, D_STRAFE, NULL);
 			} else {
 				dragon_start(c, D_HOVER, NULL);
@@ -1512,7 +1735,11 @@ static void dragon_update(int i, float dt, const float player[3]) {
 			if (c->attacks == ACT_TURN) // (the turn carries it round)
 				c->heading = wrap(c->heading + fmaxf(-0.9f * dt, fminf(0.9f * dt, diff)));
 			if (c->attacks == ACT_WALK) {
-				c->pos[0] += -sinf(c->heading) * k->walk_speed * dt, c->pos[2] += -cosf(c->heading) * k->walk_speed * dt;
+				const float hx = c->pos[0] - sinf(c->heading) * k->radius, hz = c->pos[2] - cosf(c->heading) * k->radius;
+				float land;
+				if (terrain_height_at(hx, hz, &land) && dragon_ground(hx, hz, land) - land <= LAND_BUILT_M) // (not on into a
+					// wall: something built ahead of its head, it turns where it stands)
+					c->pos[0] += -sinf(c->heading) * k->walk_speed * dt, c->pos[2] += -cosf(c->heading) * k->walk_speed * dt;
 				c->heading = wrap(c->heading + fmaxf(-0.4f * dt, fminf(0.4f * dt, diff)));
 			}
 			if (c->attacks == ACT_BREATHE)
@@ -1539,7 +1766,7 @@ static void dragon_update(int i, float dt, const float player[3]) {
 			c->attacks = ACT_INHALE, play_clip(c, "inhale"), c->shot_t = DRAGON_BREATH_EVERY_S;
 		} else if (dist > 40.0f) {
 			c->attacks = ACT_WALK, play_clip(c, "walk");
-		} else if (!c->grounded && c->rend_t <= 0.0f && c->dtime > DRAGON_GROUND_S) {
+		} else if (!c->grounded && c->rend_t <= 0.0f && c->dtime > DRAGON_GROUND_S * (k->has_fly ? fmaxf(0.25f, k->fly[4]) : 1.0f)) {
 			c->land_at[1] = c->pos[1];
 			dragon_start(c, D_TAKEOFF, "takeoff");
 			sfx_play_at("dragon_takeoff", c->pos, 200.0f);
@@ -1763,7 +1990,6 @@ static int trapped;        // (Soul Trap: souls taken, for main to put in a gem)
 #define ALLY_FETCH_M 32.0f   // ...and past this (or through a door) is brought to your side
 #define ALLY_SEEK_M 20.0f    // it goes for the hostile within this of it
 #define ALLY_BOOST 1.5f      // (rallied: its blows this much harder)
-static int opening_side; // (the keep: 1 with Ralof, 2 with Hadvar; 0 the opening's over or not begun)
 
 int creatures_opening_bodies(int place) {
 	int n = 0;
@@ -1884,7 +2110,7 @@ int creatures_reanimate(const float eye[3], const float dir[3], float reach, flo
 		return 0;
 	Creature *c = &live[best];
 	c->state = IDLE, c->health = c->max_health, c->ally = 1, c->ally_left = seconds, c->hostile = 0, c->aware = 0.0f;
-	c->fall = 0.0f, c->lie = 0.0f, c->clip_t = 0.0f, c->timer = 1.0f, c->soul_left = 0.0f, c->killmoved = 0;
+	c->fall = 0.0f, c->lie = 0.0f, c->clip_t = 0.0f, c->timer = 1.0f, c->soul_left = 0.0f, c->killmoved = 0, c->rag = 0;
 	last_summoned = best;
 	actors_beast_fall(c->beast, 0.0f, 0.0f);
 	play(c, "idle");
@@ -1902,8 +2128,11 @@ int creatures_rally_allies(float seconds) {
 int creatures_heal_allies(float health) {
 	int n = 0;
 	for (int i = 0; i < MAX_LIVE; i++)
-		if (live[i].used && live[i].ally && live[i].state != DEAD && live[i].health < live[i].max_health)
+		if (live[i].used && live[i].ally && live[i].state != DEAD && live[i].health < live[i].max_health) {
 			live[i].health = fminf(live[i].max_health, live[i].health + health), n++;
+			if (spell_art >= 0) // (Heal Other's glow on each)
+				bodyart_on(spell_art, i, BA_HEAL, 0.0f);
+		}
 	return n;
 }
 
@@ -1979,6 +2208,150 @@ static int victim_of(Creature *c, const float you[3], float dt) {
 	return c->victim = best;
 }
 
+// A spell's art on a mage (its key's: magicfx), for seconds (0: played once); 0 if it has none
+static int mage_art(int i, const char *key, int tag, float seconds) {
+	const FxmSpellArt *art = key[0] ? fxm_spell_art(key) : NULL;
+	return art && art->hit >= 0 && bodyart_on(art->hit, i, tag, seconds);
+}
+
+static int player_aiming; // (you're readying, casting an aimed spell: creatures_player_casting)
+
+void creatures_player_casting(int aiming) {
+	player_aiming = aiming;
+}
+
+// A spell's casting art in a mage's hand (h: 0 left, 1 right; effect -1: none) in a sequence: begun with its
+// mIntro (a ward's mCastStart), then the one asked for (NULL: as it is)
+static void hand_art(Creature *c, int h, int effect, const char *seq, const float palm[3], const float fwd[3]) {
+	if (c->hand_eff[h] != effect || (c->hand_fx[h] && !fxm_alive(c->hand_fx[h]))) {
+		if (c->hand_fx[h])
+			fxm_stop(c->hand_fx[h]);
+		c->hand_fx[h] = 0, c->hand_eff[h] = effect;
+		if (effect < 0 || !palm)
+			return;
+		float an[12];
+		fxm_anchor_dir(an, palm, fwd, 1.0f);
+		c->hand_fx[h] = fxm_play(effect, fxm_has_seq(effect, "mIntro") ? "mIntro" : fxm_has_seq(effect, "mCastStart") ? "mCastStart"
+		                         : seq, an, 1.0f, 0);
+		return;
+	}
+	if (!c->hand_fx[h] || !palm)
+		return;
+	float an[12], dur = 0.0f;
+	fxm_anchor_dir(an, palm, fwd, 1.0f);
+	fxm_move(c->hand_fx[h], an);
+	const float t = fxm_time(c->hand_fx[h], &dur);
+	if ((fxm_playing(c->hand_fx[h], "mIntro") || fxm_playing(c->hand_fx[h], "mCastStart")) && t < dur)
+		return; // (coming up: then on)
+	if (seq && fxm_has_seq(effect, seq) && !fxm_playing(c->hand_fx[h], seq))
+		fxm_set_seq(c->hand_fx[h], seq);
+}
+
+// A stream mage's spell (Flames, Frostbite, Sparks) held on whoever it fights, a frame of it: its harm by
+// the second where it reaches (your ward, your resistances take theirs: as a breath's - frost your stamina
+// too, lightning your magicka), drawn from its hand as yours are. 0 once it's done
+static int mage_stream(int i, Creature *c, const Kind *k, const float at[3], float dist, float dt) {
+	if ((c->stream_t -= dt) <= 0.0f || dist > k->mage_reach + 1.0f) {
+		c->stream_t = 0.0f;
+		return 0;
+	}
+	c->hand_cast = 0.3f; // (its hands casting)
+	float palms[2][3];
+	float from[3] = {c->pos[0] - sinf(c->heading) * 0.5f, c->pos[1] + 1.25f, c->pos[2] - cosf(c->heading) * 0.5f};
+	if (actors_beast_palms(c->beast, palms))
+		memcpy(from, palms[1], sizeof(from));
+	const float to[3] = {at[0], at[1] + 1.1f, at[2]};
+	float d[3] = {to[0] - from[0], to[1] - from[1], to[2] - from[2]};
+	const float l = fmaxf(sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]), 0.01f);
+	for (int q = 0; q < 3; q++)
+		d[q] /= l;
+	const int reaches = l <= k->mage_reach && collision_ray(from, to) >= 1.0f;
+	if (reaches) {
+		if (cur_victim >= 0)
+			hurt_victim(cur_victim, k->mage_damage * dt, 0);
+		else
+			breath_taken += k->mage_damage * dt, breath_element_taken = k->mage_element;
+	}
+	const float reach = fminf(l, k->mage_reach); // (Skyrim's spray models are played by too few particles here: ours, as your own)
+	const float end[3] = {from[0] + d[0] * reach, from[1] + d[1] * reach, from[2] + d[2] * reach};
+	spellfx_stream(k->mage_element, from, end, reaches);
+	return 1;
+}
+
+// A mage's hands in a fight, as Skyrim draws its NPCs': its spell's casting art in both (charging as it aims,
+// mCast as it casts), the left its ward's while that's up. Out of a fight, dead, far off: none
+static void mage_hands(int i, Creature *c, const Kind *k, const float you[3], float dt) {
+	(void)i;
+	if (c->state != SHOOT) // (its stream cut off: struck, knocked down)
+		c->stream_t = 0.0f;
+	const FxmSpellArt *bolt = k->mage_bolt[0] ? fxm_spell_art(k->mage_bolt) : NULL;
+	if (!c->hand_fx[0] && !c->hand_fx[1] && (!bolt || bolt->cast < 0))
+		return;
+	float palms[2][3];
+	const int fighting = bolt && bolt->cast >= 0 && c->hostile && c->aware >= 1.0f && c->state != DEAD && c->state != FLEE &&
+	                     c->state != KNOCKED && c->state != ARREST && !c->ally &&
+	                     hypotf(you[0] - c->pos[0], you[2] - c->pos[2]) < MAGE_HANDS_M && actors_beast_palms(c->beast, palms);
+	if (!fighting) {
+		hand_art(c, 0, -1, NULL, NULL, NULL), hand_art(c, 1, -1, NULL, NULL, NULL);
+		return;
+	}
+	const float fwd[3] = {-sinf(c->heading), 0.0f, -cosf(c->heading)};
+	c->hand_cast -= dt;
+	const char *seq = c->hand_cast > 0.0f ? "mCast" : c->state == SHOOT ? "mCharge" : "mIdle";
+	hand_art(c, 1, bolt->cast, seq, palms[1], fwd);
+	const FxmSpellArt *ward = c->ward_left > 0.0f && k->mage_ward[0] ? fxm_spell_art(k->mage_ward) : NULL;
+	if (ward && ward->cast >= 0)
+		hand_art(c, 0, ward->cast, "mCast", palms[0], fwd);
+	else
+		hand_art(c, 0, bolt->cast, seq, palms[0], fwd);
+}
+
+// A mage's spells on itself, as Skyrim's combat AI casts them: its flesh spell and cloak as a fight starts
+// (they last a minute), its ward up while you aim a spell at it; its cloak burns you when you're close
+static void mage_self(int i, Creature *c, const Kind *k, const float player[3], float dt) {
+	// (you, wherever it's fighting - a mage at your follower still wards your spell, its cloak still burns you)
+	const float dist = hypotf(player[0] - c->pos[0], player[2] - c->pos[2]);
+	const int near_level = fabsf(player[1] - c->pos[1]) < 3.0f;
+	c->flesh_left -= dt, c->cloak_left -= dt, c->ward_cd -= dt;
+	if (c->ward_left > 0.0f && (c->ward_left -= dt) <= 0.0f)
+		bodyart_off(i, BA_WARD), c->ward_taken = 0.0f;
+	if (!(k->flags & F_PERSON) || c->ally)
+		return;
+	const int fighting = c->hostile && c->aware >= 1.0f && c->state != FLEE && c->state != KNOCKED && c->state != ARREST;
+	if (!fighting) {
+		if (c->state == IDLE || c->state == WANDER)
+			c->self_cast = 0; // (the fight over: next time, cast again)
+		return;
+	}
+	if (!c->self_cast && dist < MAGE_WARD_M) {
+		c->self_cast = 1;
+		if (k->mage_flesh[0] && k->mage_flesh_mag > 0.0f) {
+			c->flesh_left = MAGE_SELF_S, mage_art(i, k->mage_flesh, BA_ARMOUR, MAGE_SELF_S);
+			game_log("creatures: %s casts %s on itself", title_of(c), k->mage_flesh);
+		}
+		if (k->mage_cloak[0] && k->mage_cloak_mag > 0.0f) {
+			c->cloak_left = MAGE_SELF_S, mage_art(i, k->mage_cloak, BA_CLOAK, MAGE_SELF_S);
+			game_log("creatures: %s casts %s on itself", title_of(c), k->mage_cloak);
+		}
+	}
+	if (c->cloak_left > 0.0f && dist < MAGE_CLOAK_M && near_level) // (its cloak: a second's harm, by the second)
+		damage_taken += k->mage_cloak_mag * dt;
+	if (c->cloak_left > 0.0f && cur_victim >= 0 && cur_victim < MAX_LIVE && // (... and the one with you it fights, beside it)
+	    hypotf(live[cur_victim].pos[0] - c->pos[0], live[cur_victim].pos[2] - c->pos[2]) < MAGE_CLOAK_M)
+		hurt_victim(cur_victim, k->mage_cloak_mag * dt, 0);
+	if (k->mage_ward[0] && k->mage_ward_mag > 0.0f && player_aiming && c->ward_cd <= 0.0f && dist < MAGE_WARD_M &&
+	    c->state != ATTACK && c->state != SHOUT) {
+		const float dx = player[0] - c->pos[0], dz = player[2] - c->pos[2];
+		const float facing = (-sinf(c->heading) * dx - cosf(c->heading) * dz) / fmaxf(dist, 0.01f);
+		if (facing > 0.0f) { // (you before it - whoever it's fighting: up it goes)
+			if (c->ward_left <= 0.0f)
+				game_log("creatures: %s raises %s", title_of(c), k->mage_ward);
+			mage_art(i, k->mage_ward, BA_WARD, MAGE_WARD_HOLD_S); // (renewed while you aim)
+			c->ward_left = MAGE_WARD_HOLD_S;
+		}
+	}
+}
+
 void creatures_update(float dt, const float player[3], int sneaking, int place) {
 	sneaking_now = sneaking;
 	hello_wait = fmaxf(0.0f, hello_wait - dt); // (the guards' greetings: one in a while)
@@ -2011,8 +2384,10 @@ void creatures_update(float dt, const float player[3], int sneaking, int place) 
 			const Spawn *sp = &spawns[s];
 			if (sp->kind < 0 || sp->place != place || sp->live >= 0 || sp->dead || (kinds[sp->kind].flags & F_REMAINS))
 				continue;
-			if ((sp->side == 1 || sp->side == 2) ? sp->side != opening_side : sp->side == 3 && opening_side)
-				continue; // (the keep's: the side you're not on, while you escape; its bandits after)
+			if ((sp->side == 1 || sp->side == 2) ? !opening_side || (sp->ambush == 4 && sp->side != opening_side)
+			                                     : sp->side == 3 && opening_side)
+				continue; // (the keep's soldiers while you escape - the other side's against you, yours with you, as Skyrim's
+				          //  scripts enable them; its placed body on its one path; its bandits after)
 			if (sp->side == SIDE_ESCAPE && quests_stage(Q_DIPLOMATIC) < THALMOR_ESCAPE_STAGE)
 				continue; // (the escape scene's: not till you're in the dungeon)
 			const int dragon = (kinds[sp->kind].flags & F_DRAGON) != 0;
@@ -2065,6 +2440,7 @@ void creatures_update(float dt, const float player[3], int sneaking, int place) 
 		const Kind *k = &kinds[c->kind];
 		const Spawn *sp = &spawns[c->spawn];
 		const float *const you = player;
+		you_now = you;
 		float vic_at[3];
 		cur_victim = c->used && c->state != DEAD ? victim_of(c, you, dt) : -1;
 		if (cur_victim >= MAX_LIVE)
@@ -2220,6 +2596,22 @@ void creatures_update(float dt, const float player[3], int sneaking, int place) 
 					goto posed;
 				}
 				if (sp->transient) {
+					// (Skyrim's: it goes back through its portal - opened round it, turned to you; it's
+					// gone at the portal's own mark, PlaceActor)
+					if (!c->leave_fx) {
+						const int portal = fxm_named("summon_portal");
+						float an[12];
+						fxm_anchor_yaw(an, c->pos, atan2f(player[0] - c->pos[0], -(player[2] - c->pos[2])) * 180.0f / (float)M_PI, 1.0f);
+						c->leave_fx = portal >= 0 ? fxm_play(portal, NULL, an, 1.0f, 0) : 0;
+						game_log("creatures: %s goes back through its portal", title_of(c));
+						if (!c->leave_fx)
+							c->leave_fx = -1;
+					}
+					if (c->leave_fx > 0 && fxm_alive(c->leave_fx) && !fxm_key(c->leave_fx, "PlaceActor")) {
+						c->ally_left = 0.0f, c->state = IDLE;
+						goto posed;
+					}
+					c->leave_fx = 0;
 					spawns[c->spawn].kind = -1;
 					sleep_creature(i);
 					continue;
@@ -2330,6 +2722,9 @@ void creatures_update(float dt, const float player[3], int sneaking, int place) 
 				goto posed;
 			}
 		}
+		if (c->state != DEAD)
+			mage_self(i, c, k, you, dt);
+		mage_hands(i, c, k, you, dt);
 		switch (c->state) {
 		case AMBUSH: { // lying in wait (in a sarcophagus, an alcove, on a throne): up when you come near
 			// (a sarcophagus: lying, out with Skyrim's clip; an alcove: stood in it, straight out at
@@ -2562,7 +2957,8 @@ void creatures_update(float dt, const float player[3], int sneaking, int place) 
 			if (k->mage_heal > 0.0f && c->health < c->max_health * MAGE_HEAL_BELOW && (c->heal_t -= dt) <= 0.0f) {
 				c->health = fminf(c->max_health, c->health + k->mage_heal); // (its healing on itself)
 				c->heal_t = MAGE_HEAL_EVERY_S;
-				spellfx_burst((const float[3]){c->pos[0], c->pos[1] + 1.0f, c->pos[2]}, ELEMENT_FORCE, 0.8f);
+				if (!mage_art(i, k->mage_heal_key, BA_HEAL, 0.0f)) // (its healing spell's own glow; ours without)
+					spellfx_burst((const float[3]){c->pos[0], c->pos[1] + 1.0f, c->pos[2]}, ELEMENT_FORCE, 0.8f);
 				game_log("creatures: %s heals itself (%.0f)", title_of(c), c->health);
 			}
 			if (from_home > GIVE_UP_M && dist > 10.0f) { // (back to its spot)
@@ -2598,8 +2994,11 @@ void creatures_update(float dt, const float player[3], int sneaking, int place) 
 				target = i, target_shown = 6.0f;
 				break;
 			}
-			if (shooter && dist < ARCHER_FAR_M && dist >= (HOLDS_BOW(k) ? ARCHER_BASH_M : 1.2f) && c->shot_t <= 0.0f && sees(c, player)) {
-				c->state = SHOOT, c->timer = DRAW_S;
+			const int streams = k->mage_held && k->mage_reach > 0.0f && k->mage_element >= 0 && !HOLDS_BOW(k);
+			const float shoot_far = streams ? k->mage_reach * 0.85f : ARCHER_FAR_M; // (a stream: from within its reach)
+			if (shooter && dist < shoot_far && dist >= (HOLDS_BOW(k) ? ARCHER_BASH_M : streams ? 0.0f : 1.2f) && c->shot_t <= 0.0f &&
+			    sees(c, player)) {
+				c->state = SHOOT, c->timer = streams ? MAGE_STREAM_WINDUP_S : DRAW_S;
 				play(c, HOLDS_BOW(k) ? "bow_draw" : "idle");
 				break;
 			}
@@ -2619,8 +3018,8 @@ void creatures_update(float dt, const float player[3], int sneaking, int place) 
 					if (collision_ray(from, to) >= 1.0f)
 						px -= dx, pz -= dz;
 				}
-				else if (!sees(c, player) || dist > ARCHER_FAR_M)
-					px += dx, pz += dz;
+				else if (!sees(c, player) || dist > shoot_far)
+					px += dx, pz += dz; // (out of sight, out of reach: closer)
 				const float ox = px - sp->pos[0], oz = pz - sp->pos[2], o = hypotf(ox, oz);
 				if (o > ARCHER_POST_M) // (not off the wall)
 					px = sp->pos[0] + ox / o * ARCHER_POST_M, pz = sp->pos[2] + oz / o * ARCHER_POST_M;
@@ -2718,6 +3117,20 @@ void creatures_update(float dt, const float player[3], int sneaking, int place) 
 				target = i, target_shown = 6.0f;
 				break;
 			}
+			if (c->timer <= 0.0f && k->mage_held && k->mage_reach > 0.0f && k->mage_element >= 0 && !HOLDS_BOW(k)) {
+				if (c->stream_t <= 0.0f) { // (its stream begun: Skyrim's Flames, Frostbite, Sparks)
+					c->stream_t = MAGE_STREAM_S;
+					game_log("creatures: %s casts %s at %.1f m", title_of(c), k->mage_bolt, dist);
+					sfx_play_at(k->mage_element == ELEMENT_FIRE ? "mag_fire_hit" : k->mage_element == ELEMENT_FROST ? "mag_frost_hit"
+					            : "mag_shock_hit", c->pos, 30.0f);
+				}
+				play(c, "idle");
+				if (!mage_stream(i, c, k, player, dist, dt)) {
+					c->shot_t = CAST_EVERY_S, c->state = CHASE;
+					target = i, target_shown = 6.0f;
+				}
+				break;
+			}
 			if (c->timer <= 0.0f) {
 				const float from[3] = {c->pos[0] - sinf(c->heading) * 0.6f, c->pos[1] + 1.4f, c->pos[2] - cosf(c->heading) * 0.6f};
 				float d[3] = {player[0] - from[0], player[1] + 1.2f - from[1], player[2] - from[2]};
@@ -2744,7 +3157,14 @@ void creatures_update(float dt, const float player[3], int sneaking, int place) 
 					play(c, "bow_release");
 					sfx_play_at("bow_fire", c->pos, 30.0f);
 				} else if (k->mage_element >= 0) { // (its own spell: Firebolt, Ice Spike, Thunderbolt... - Skyrim's numbers)
-					projectiles_fire_hostile_bolt(from, d, BOLT_SPEED_MS, k->mage_element, k->mage_damage, k->mage_area);
+					const int shot = projectiles_fire_hostile_bolt(from, d, BOLT_SPEED_MS, k->mage_element, k->mage_damage, k->mage_area);
+					const FxmSpellArt *art = k->mage_bolt[0] && !k->mage_held ? fxm_spell_art(k->mage_bolt) : NULL;
+					if (art && art->proj >= 0) // (its own bolt's look - Ice Spike's, Incinerate's; a stream's, the novice bolt's still)
+						projectiles_set_art(shot, art->proj, art->expl);
+					c->hand_cast = 0.6f;
+					for (int h = 0; h < 2; h++)
+						if (c->hand_fx[h] && fxm_has_seq(c->hand_eff[h], "mCast") && !(h == 0 && c->ward_left > 0.0f))
+							fxm_restart(c->hand_fx[h], "mCast");
 					game_log("creatures: %s casts (element %d, %.0f)", title_of(c), k->mage_element, k->mage_damage);
 					sfx_play_at(k->mage_element == ELEMENT_FIRE ? "mag_fire_hit" : k->mage_element == ELEMENT_FROST ? "mag_frost_hit"
 					            : "mag_shock_hit", c->pos, 30.0f);
@@ -2785,8 +3205,16 @@ void creatures_update(float dt, const float player[3], int sneaking, int place) 
 			break;
 		}
 		case DEAD:
-			if (c->killmoved) { // (Skyrim's paired clip, through to its end and held there)
+			if (c->rag) { // (a person's body in its ragdoll: physics lays it down - Skyrim's, Vita-sized)
+				if (c->rag == 1)
+					rag_start(c, k);
 				actors_beast_fall(c->beast, 0.0f, 0.0f);
+				if (c->rag == 2 && !actors_beast_ragdoll_on(c->beast)) // (its body unloaded and back: lying as its death
+					c->rag = 0, c->killmoved = 0, c->clip[0] = 0, c->clip_t = 30.0f; //  clip ends)
+			} else if (c->killmoved) { // (Skyrim's paired clip, through to its end - then its ragdoll, as Skyrim's)
+				actors_beast_fall(c->beast, 0.0f, 0.0f);
+				if (c->clip_t >= clip_len(c, c->clip, NULL) && clip_len(c, c->clip, NULL) > 0.0f && !(k->flags & F_NO_DEATH_CLIP))
+					c->rag = 1;
 				if (c->km_u < 1.0f) { // (eased into place over the first moments)
 					c->km_u = fminf(1.0f, c->km_u + dt / 0.3f);
 					const float e = c->km_u * c->km_u * (3.0f - 2.0f * c->km_u);
@@ -2895,7 +3323,21 @@ static void hurt(int i, float damage, int stagger) {
 	if (c->state == DEAD)
 		return;
 	const Kind *k = &kinds[c->kind];
-	damage *= 1.0f - fminf(0.8f, k->armor * (1.0f - armor_pierce) * 0.0012f); // (their armour turns some aside, as yours does)
+	if (spell_element >= 0 && blame && c->ward_left > 0.0f && k->mage_ward_mag > 0.0f && damage > 0.0f) {
+		// (its ward up: your spell stopped, till it has stopped more than its strength - then it breaks, the rest through)
+		c->ward_taken += damage;
+		if (c->ward_taken > k->mage_ward_mag) {
+			damage = c->ward_taken - k->mage_ward_mag;
+			c->ward_left = 0.0f, c->ward_taken = 0.0f, c->ward_cd = MAGE_WARD_AGAIN_S;
+			bodyart_break(i, BA_WARD, "mWardBreak");
+			game_log("creatures: %s's ward breaks", title_of(c));
+		} else {
+			bodyart_flash(i, BA_WARD, "mWardHitAbsorb");
+			damage = 0.0f;
+		}
+	}
+	const float flesh = c->flesh_left > 0.0f ? k->mage_flesh_mag : 0.0f; // (Oakflesh on it: its armour)
+	damage *= 1.0f - fminf(0.8f, (k->armor + flesh) * (1.0f - armor_pierce) * 0.0012f); // (their armour turns some aside, as yours does)
 	if (c->marked_left > 0.0f) // (Marked for Death: its armour stripped - Skyrim's -25 armour a word, here a quarter more)
 		damage *= 1.25f;
 	c->health -= damage;
@@ -2911,10 +3353,15 @@ static void hurt(int i, float damage, int stagger) {
 			activators_open_lids(c->pos, 1.6f);              //  the same - some are a secret way on: Skuldafn's)
 		c->fall = c->state == KNOCKED ? c->fall : 0.0f;
 		c->health = 0.0f, c->state = DEAD, c->clip[0] = 0, c->clip_t = 0.0f;
+		for (int h = 0; h < 2; h++) // (a mage's spells in its hands: out)
+			if (c->hand_fx[h])
+				fxm_stop(c->hand_fx[h]), c->hand_fx[h] = 0, c->hand_eff[h] = -1;
+		c->stream_t = 0.0f; // (... its stream)
 		spawns[c->spawn].dead = 1, spawns[c->spawn].dead_at = lighting_game_hours();
 		if (c->soul_left > 0.0f)
 			trapped++, c->soul_left = 0.0f;
 		voice(c, "death");
+		c->rag = (k->flags & F_PERSON) && !(k->flags & F_NO_DEATH_CLIP) ? 1 : 0; // (Skyrim's: a person's body to its ragdoll)
 		if ((death_push[0] != 0.0f || death_push[1] != 0.0f) && !(k->flags & F_DRAGON)) { // (flung along the blow)
 			const float s = fminf(1.0f, DEATH_PUSH_HEIGHT_M / fmaxf(k->height * k->scale, 0.5f));
 			c->knock[0] = death_push[0] * s, c->knock[1] = death_push[1] * s;
@@ -3043,6 +3490,20 @@ int creatures_area(const float pos[3], float radius, float damage) {
 	return n;
 }
 
+int creatures_strike(const float pos[3], float reach, float damage) {
+	int n = 0;
+	for (int i = 0; i < MAX_LIVE; i++) {
+		const Creature *c = &live[i];
+		if (!c->used || c->state == DEAD || (!blame && (c->ally || !c->hostile)) || fabsf(c->pos[1] - pos[1]) > fmaxf(2.5f, kinds[c->kind].height))
+			continue;
+		float near[2];
+		const float touch = body_near(c, pos[0], pos[2], near);
+		if (hypotf(near[0] - pos[0], near[1] - pos[2]) - touch < reach)
+			hurt(i, damage, 1), n++;
+	}
+	return n;
+}
+
 int creatures_area_dot(const float pos[3], float radius, float dps, float seconds, float slow_seconds) {
 	int n = 0;
 	for (int i = 0; i < MAX_LIVE; i++) {
@@ -3155,7 +3616,7 @@ int creatures_killmove_pick(const float eye[3], const float dir[3], float reach,
 	const Kind *bk = &kinds[b->kind];
 	if ((bk->flags & F_DRAGON) || b->held || b->state == KNOCKED)
 		return -1;
-	const int hidden = sneaking_now && sneak_melee > 1.0f && b->aware < 1.0f && b->state != CHASE && b->state != ATTACK && b->state != SHOUT;
+	const int hidden = sneaking_now && sneak_melee > 1.0f && unseen_by(b);
 	if (b->health > damage * player_mult * (hidden ? sneak_melee : 1.0f))
 		return -1;
 	for (int i = 0; i < MAX_LIVE; i++) { // (the last of them: nobody else hostile near)
@@ -3179,8 +3640,8 @@ int creatures_killmove_strike(int i) {
 		return 0;
 	death_push[0] = death_push[1] = 0.0f;
 	blow_unseen = 0;
-	hurt(i, live[i].health + 1.0f, 0);
-	return live[i].state == DEAD;
+	hurt(i, (live[i].health + 1.0f) * 1000.0f, 0); // (whatever its armour takes off: a killmove's blow is the end of it -
+	return live[i].state == DEAD;                  //  its health and one, armour-cut, left a bandit up and the move undone)
 }
 
 int creatures_take_blow_kill(int *unseen) {
@@ -3201,7 +3662,8 @@ int creatures_killmove(int i, const char *clip, const float pos[3], float headin
 	c->km_heading_from = c->heading;
 	c->pos[1] = ground_at(pos[0], pos[2], pos[1]);
 	c->heading = heading, c->knock[0] = c->knock[1] = 0.0f, c->fall = 0.0f;
-	c->killmoved = 1, c->sloped = 1, c->slope_pitch = c->slope_roll = 0.0f;
+	c->killmoved = 1, c->sloped = 1, c->slope_pitch = c->slope_roll = 0.0f, c->rag = 0;
+	actors_beast_ragdoll(c->beast, NULL, NULL);
 	snprintf(c->clip, sizeof(c->clip), "%s", clip), c->clip_t = 0.0f;
 	game_log("creatures: %s killmove %s", title_of(c), clip);
 	return 1;
@@ -3213,13 +3675,10 @@ int creatures_killmove_done(int i) {
 	Creature *c = &live[i];
 	if (c->state != DEAD)
 		return 0;
-	if (c->health <= 0.0f) {
-		const float dl = clip_len(c, c->clip, NULL);
-		// Released instantly when death animation finishes, transitions to ragdoll (c->fall > 0), or lethal blow landed
-		if (c->fall > 0.0f || (dl > 0.0f && c->clip_t >= fminf(dl, 1.2f)) || c->clip_t >= 1.5f)
-			return 1;
-	}
-	return 0;
+	// (Skyrim's paired clip played through, as the game does - cut at 1.2 s, yours snapped back mid-move while the
+	//  victim's went on: the "clunky" killmove of Nov 7. Done at its end, or if it's somehow not in one)
+	const float dl = clip_len(c, c->clip, NULL);
+	return !c->killmoved || dl <= 0.0f || c->clip_t >= dl;
 }
 
 void creatures_set_blow_power(int power) {
@@ -3670,7 +4129,36 @@ static int mindless(const Kind *k) {
 	return 0;
 }
 
+void creatures_set_spell_art(int effect) {
+	spell_art = effect;
+}
+
+int creatures_kind_of(int i) {
+	return i >= 0 && i < MAX_LIVE && live[i].used ? live[i].kind : -1;
+}
+
+int creatures_body_at(int i, int kind, float out[3], float *heading) {
+	if (i < 0 || i >= MAX_LIVE || !live[i].used || live[i].kind != kind || live[i].state == DEAD)
+		return 0;
+	const Creature *c = &live[i];
+	const Kind *k = &kinds[c->kind];
+	out[0] = c->pos[0], out[2] = c->pos[2];
+	out[1] = c->pos[1] + (c->state == KNOCKED ? fminf(k->height * 0.15f, 0.3f) : k->height * 0.6f); // (down: low)
+	*heading = c->heading;
+	return 1;
+}
+
+static int bewitch_art(Creature *c, int effect, float max_level, float seconds);
+
 static int bewitch(Creature *c, int effect, float max_level, float seconds) {
+	if (!bewitch_art(c, effect, max_level, seconds))
+		return 0;
+	if (spell_art >= 0 && effect != CSPELL_FRENZY && effect != CSPELL_SOULTRAP) // (its look on it while it lasts)
+		bodyart_on(spell_art, (int)(c - live), BA_MIND, seconds);
+	return 1;
+}
+
+static int bewitch_art(Creature *c, int effect, float max_level, float seconds) {
 	const Kind *k = &kinds[c->kind];
 	if (c->state == DEAD || c->state == DRAGON || c->state == RISE || (max_level > 0.0f && (float)c->level > max_level))
 		return 0; // (dragons: none of it takes)
@@ -4296,4 +4784,10 @@ int creatures_body_side(uint32_t container_ref) {
 
 void creatures_set_challenger(uint32_t ref) {
 	challenger_ref = ref;
+}
+
+void creatures_calm_arrests(void) { // (a save loaded: no guard still on his way to stop you for what you did after it)
+	for (int i = 0; i < MAX_LIVE; i++)
+		if (live[i].used && live[i].state == ARREST)
+			live[i].state = IDLE, live[i].arrest_wait = ARREST_AGAIN_S, live[i].aware = 0.0f;
 }

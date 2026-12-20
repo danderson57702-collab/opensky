@@ -43,7 +43,7 @@
 #define CART_SPEED 2.6f        // m/s along the road (Skyrim's carts amble)
 #define CART_FAST 4.4f         // (at most: the talk on the cart is shorter than our road at a walk)
 #define CART_GREET_M 28.0f     // INFO 000F778A this far before Helgen's east gate (INFO 000F5E78 at it)
-// The opening, as Skyrim's (the user's reference video, to the second - Nov 10): black; "Bethesda Game Studios" 3.5-7.5 s;
+// The opening, as Skyrim's (the user's reference video, to the second - Nov 10): black; the studio's name 3.5-7.5 s;
 // "Presents" 9.5-12.5 s; the ride fades in from 14 s, slowly, to 32 s; INFO 020181BC over it 21.5-25.5 s; the
 // game's name 27-31.5 s; INFO 00101AEA at 48 s
 #define OPEN_BLACK_S 14.0f      // the ride begins in black this long...
@@ -462,6 +462,7 @@ static void scene_variants(const char *name, int from, int to, int last) {
 	queue_lines(name, from, to, last);
 }
 
+#define SCENE_FADE_M 25.0f // (past hearing: a scene's voice fades out over this)
 #define SCENE_HEAR_M 14.0f
 
 static int speaking(void) {
@@ -552,10 +553,17 @@ static void speech_step(float dt) {
 	}
 	if (i >= 0 && talk_named(i) && actors_shown(i, at) && hypotf(at[0] - ear[0], at[2] - ear[2]) < SCENE_HEAR_M) {
 		talk_scene(i, &path, (const char *const *)&text, 1);
-	} else { // (no one here plays them: heard, with their name)
-		voice_play(path);
-		voice_set_mix(1.0f, 0.0f);
-		ui_subtitle(talk_named(i) ? talk_name(i) : name, text);
+	} else { // (no one here plays them: heard, with their name - fading out past hearing as anyone's voice does: a tester
+		//  who'd gone his own way still heard Hadvar's lines at full voice)
+		float gain = 1.0f;
+		if (i >= 0 && actors_where(i, at)) {
+			const float d = hypotf(at[0] - ear[0], at[2] - ear[2]);
+			gain = d <= SCENE_HEAR_M ? 1.0f : fmaxf(0.0f, 1.0f - (d - SCENE_HEAR_M) / SCENE_FADE_M);
+		}
+		voice_play(path); // (played even unheard: the scene keeps its pace)
+		voice_set_mix(gain, 0.0f);
+		if (gain > 0.0f)
+			ui_subtitle(talk_named(i) ? talk_name(i) : name, text);
 		sc.offscreen = 1;
 	}
 	sc.gap = LINE_GAP_S;
@@ -1102,7 +1110,11 @@ static void toward_actor(const Action *a, int i) {
 	float dx = me[0] - them[0], dz = me[2] - them[2];
 	const float d = fmaxf(hypotf(dx, dz), 0.01f);
 	dx /= d, dz /= d;
-	const float apart = 1.4f, from = both ? d * 0.5f + apart * 0.5f : apart;
+	const float apart = 1.4f;
+	float from = both ? d * 0.5f + apart * 0.5f : apart;
+	float surface;
+	if (both && objects_water_at(them[0] + dx * from, them[2] + dz * from, &surface) && surface > them[1] + 0.2f)
+		from = apart; // (halfway is the river - Riverwood's: a tester saw Ralof and Gerdur meet standing in it. On their bank)
 	if (d <= from + 0.3f)
 		return; // (near enough)
 	const float to[3] = {them[0] + dx * from, them[1], them[2] + dz * from};
@@ -1368,10 +1380,12 @@ static void road_at(float s, float pos[3], float *heading, float *pitch) {
 
 // A point of the cart (its frame: x right, y up, z back) in the world, tilted with it (pitch:
 // its nose up) - the benches go down a hill with the bed, not through it
-static float cart_pitch, cart_base[3], cart_heading;
+static float cart_pitch, cart_roll, cart_base[3], cart_heading;
 static void cart_point(const float base[3], float heading, const float in[3], float out[3]) {
+	const float cr = cosf(cart_roll), sr = sinf(cart_roll); // (rolled about its length first, as the model is)
+	const float rx = in[0] * cr - in[1] * sr, ry = in[0] * sr + in[1] * cr;
 	const float cp = cosf(cart_pitch), sp = sinf(cart_pitch);
-	const float local[3] = {in[0], in[1] * cp - in[2] * sp, in[2] * cp + in[1] * sp};
+	const float local[3] = {rx, ry * cp - in[2] * sp, in[2] * cp + ry * sp};
 	const float c = cosf(heading), s = sinf(heading);
 	out[0] = base[0] + local[0] * c + local[2] * s;
 	out[1] = base[1] + local[1];
@@ -1397,6 +1411,8 @@ static const float PLAYER_EYE[3] = {-0.45f, BED_Y + 1.15f, 1.3f}; // (sat: the h
 #define HORSE_AHEAD_M 3.4f
 
 #define CART_AXLE_M 1.8f // (its wheels this far before and behind its middle)
+#define CART_ROLL_MAX 0.14f // (8 degrees at most, either way)
+#define CART_HALF_W_M 0.9f // (its wheels this far either side of its middle)
 #define CART_EASE 0.9f   // (how quickly it follows the road's turns and slopes: no jolts)
 
 static void cart_place(float dt, float *player_heading, float player_pos[3]) {
@@ -1415,13 +1431,22 @@ static void cart_place(float dt, float *player_heading, float player_pos[3]) {
 		ground &= terrain_height_at(base[0] + fx * d, base[2] + fz * d, &h);
 		sum_h += h, sum_dh += d * h, sum_dd += d * d;
 	}
-	static float heading, pitch, y, last_pitch, last_y;
+	// (and across it: the left wheels' ground against the right's - its roll on a camber; a tester saw the cart and its
+	//  passengers level on a sloping road)
+	float left = base[1], right = base[1];
+	const float rxv = cosf(want_heading), rzv = -sinf(want_heading); // (its right)
+	ground &= terrain_height_at(base[0] - rxv * CART_HALF_W_M, base[2] - rzv * CART_HALF_W_M, &left);
+	ground &= terrain_height_at(base[0] + rxv * CART_HALF_W_M, base[2] + rzv * CART_HALF_W_M, &right);
+	static float heading, pitch, y, last_pitch, last_y, roll, last_roll;
 	static int smooth;
 	if (stage_t < dt * 1.5f)
 		smooth = 0, last_pitch = 0.0f, last_y = base[1];
 	// (the ground only once it's streamed in - till then, as last known: a cart tipping to and fro
 	// as the land loaded was a see-saw too)
 	const float want_pitch = ground ? atanf(sum_dh / sum_dd) : last_pitch;
+	const float want_roll = ground ? fmaxf(-CART_ROLL_MAX, fminf(CART_ROLL_MAX, atanf((right - left) / (2.0f * CART_HALF_W_M))))
+	                               : last_roll; // (a road cut across a hillside read as 20 degrees: the wheels' track is flatter)
+	last_roll = want_roll;
 	const float want_y = ground ? sum_h / 5.0f - 0.05f : last_y;
 	last_pitch = want_pitch, last_y = want_y;
 	if (!smooth && ground)
@@ -1435,12 +1460,13 @@ static void cart_place(float dt, float *player_heading, float player_pos[3]) {
 	while (dh < -(float)M_PI)
 		dh += 2.0f * (float)M_PI;
 	heading += dh * ease, pitch += (want_pitch - pitch) * ease, y += (want_y - y) * ease;
-	base[1] = y, cart_pitch = pitch;
+	roll += (want_roll - roll) * ease;
+	base[1] = y, cart_pitch = pitch, cart_roll = roll;
 	memcpy(cart_base, base, sizeof(cart_base)), cart_heading = heading;
 	static const uint8_t tint[3] = {205, 200, 190};
 	if (cart_prop < 0 && cart_model >= 0)
 		cart_prop = doors_prop(cart_model, tint);
-	doors_prop_place(cart_prop, base, heading, pitch);
+	doors_prop_place_rolled(cart_prop, base, heading, pitch, roll);
 	for (size_t k = 0; k < sizeof(SEATS) / sizeof(SEATS[0]); k++) {
 		const int i = who(SEATS[k].who);
 		if (i < 0)
@@ -1452,6 +1478,10 @@ static void cart_place(float dt, float *player_heading, float player_pos[3]) {
 			actors_script(i, 1), actors_script_clip(i, SEATS[k].clip, 0);
 		actors_script(i, 1);
 		actors_script_place(i, at, heading + SEATS[k].turn);
+		// (tilted with the bed: a sideways-sat passenger takes its pitch as a lean and its roll as a tilt forward - the
+		//  cart's tilt in their own facing)
+		const float t = SEATS[k].turn;
+		actors_tilt(i, pitch * cosf(t) - roll * sinf(t), pitch * sinf(t) + roll * cosf(t));
 	}
 	cart_point(base, heading, PLAYER_SEAT, player_pos);
 	cart_point(base, heading, PLAYER_EYE, cart_eye);
@@ -1741,6 +1771,8 @@ static void mounts_update(float left_m, float dt) {
 }
 
 static void cart_gone(void) {
+	for (size_t k = 0; k < sizeof(SEATS) / sizeof(SEATS[0]); k++) // (off the cart: upright again)
+		actors_tilt(who(SEATS[k].who), 0.0f, 0.0f);
 	actors_script_far(who("elenwen"), 0), actors_script_far(who("generaltullius"), 0);
 	for (int k = 0; k < 2; k++) {
 		if (mounts[k] >= 0)

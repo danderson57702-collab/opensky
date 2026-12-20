@@ -25,7 +25,9 @@ int riding_take_reopen(void); // (the stablemaster to talk to again: his offer, 
 // Your horse under the crosshair (within reach): 1, its distance along the ray and "Ride Horse"
 int riding_aim(const float eye[3], const float dir[3], float *along, const char **label);
 int riding_mounted(void);
+float riding_saddle_m(void); // (in the saddle: the body's lift - Skyrim's rider clips hang it from the saddle; else 0)
 // Into the saddle: where you are now (the horse's back) and which way you face (degrees)
+int riding_take_stolen(void); // (whether the horse just mounted was stolen from the stables: once)
 int riding_mount(float feet[3], float *yaw_deg); // (1: in the saddle; 0: no horse of yours, feet untouched)
 // Down from it: where you stand (beside it)
 void riding_dismount(float feet[3]);

@@ -83,6 +83,11 @@ int interior_gate_door(const char *title, const char **label) {
 			return k;
 		}
 	}
+	for (int k = 0; k < outside_count && current < 0; k++) // (else a door by its label: "Bryling's House" - a test's way in)
+		if (outside[k].label && !strcmp(outside[k].label, title)) {
+			*label = outside[k].label;
+			return k;
+		}
 	return -1;
 }
 

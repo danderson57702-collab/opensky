@@ -4,6 +4,7 @@
 #include "worlds.h"
 #include "gamelog.h"
 
+#include <ctype.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -19,6 +20,7 @@
 #include "preview.h"
 #include "loot.h"
 #include "magic.h"
+#include "fxmodel.h"
 #include "perks.h"
 #include "quests.h"
 #include "worldmap.h"
@@ -33,6 +35,7 @@
 #include "music.h"
 #include "post.h"
 #include "ui.h"
+#include "spellfx.h"
 #include "voice.h"
 #include "gametext.h"
 
@@ -50,12 +53,49 @@ enum { MAIN_RESUME, MAIN_INVENTORY, MAIN_MAGIC, MAIN_SKILLS, MAIN_MAP, MAIN_QUES
 #define CARRIED_MAX 256
 #define CONTAINER_LIST 128 // (a container's different items, as items.c holds)
 #define MENU_ROWS 10 // lines shown at once; longer lists scroll with the selection
-enum { OPT_MUSIC, OPT_VOICE, OPT_SUBTITLES, OPT_STAIRS, OPT_LOOK, OPT_INVERT, OPT_POST, OPT_FXAA, OPT_FSR, OPT_MOTION, OPT_DIFFICULTY, OPT_PERFORMANCE,
+enum { OPT_MUSIC, OPT_VOICE, OPT_SUBTITLES, OPT_STAIRS, OPT_LOOK, OPT_INVERT, OPT_POST, OPT_FXAA, OPT_FSR, OPT_DIFFICULTY, OPT_MODE, OPT_PERFORMANCE,
        OPT_FRAME_RATE, OPT_RESOLUTION, OPT_DYNRES, OPT_CONTROLS, OPT_REAR_TOUCH, OPT_KEYS, OPT_COMPASS, OPT_FOV_FIRST, OPT_FOV_THIRD, OPT_CROSSHAIR, OPT_MARKERS, OPT_BAR_FADE, OPT_READOUT, OPT_MEASURE, OPT_LIVEAREA, OPT_BACK,
-       OPT_COUNT }; // (Debug controls and the crafting kit: not here - turned on by a test run only, autotest.c)
+       OPT_ADVANCED, OPT_GRASS, OPT_GRASS_REACH, OPT_TREES, OPT_PEOPLE, OPT_OBJECTS, OPT_SMOKE, OPT_SUN_RAYS, OPT_TEXTURES, OPT_KILLMOVES, OPT_COUNT }; // (Debug controls and the crafting kit: not here - turned on by a test run only, autotest.c)
+// Options in Skyrim's tabs (Dec 19, the A + B menus): Gameplay, Controls, Display, Audio - and Graphics, what Mode sets and
+// the rest of the graphics (beta-4: Mode and the settings it sets side by side read as duplicates, so they're apart). L / R
+// step through the tabs; selected indexes the tab's rows; opt_id() is that row's option
+#define OPT_TABS 5
+static const char *const OPT_TAB_NAMES = "Gameplay|Controls|Display|Audio|Graphics";
+static int opt_tab;
+static int opt_map[OPT_COUNT], opt_n;
+static const unsigned char OPT_TAB_ROWS[OPT_TABS][20] = {
+	{OPT_DIFFICULTY, OPT_KILLMOVES, OPT_STAIRS, OPT_LIVEAREA, OPT_BACK},
+	{OPT_CONTROLS, OPT_KEYS, OPT_REAR_TOUCH, OPT_LOOK, OPT_INVERT, OPT_BACK},
+	{OPT_MODE, OPT_SUBTITLES, OPT_COMPASS, OPT_CROSSHAIR, OPT_MARKERS, OPT_BAR_FADE, OPT_FOV_FIRST, OPT_FOV_THIRD, OPT_BACK},
+	{OPT_MUSIC, OPT_VOICE, OPT_BACK},
+	{OPT_PERFORMANCE, OPT_FRAME_RATE, OPT_RESOLUTION, OPT_DYNRES, OPT_FSR, OPT_FXAA, OPT_POST, OPT_GRASS, OPT_GRASS_REACH,
+	 OPT_TREES, OPT_PEOPLE, OPT_OBJECTS, OPT_SMOKE, OPT_SUN_RAYS, OPT_TEXTURES, OPT_READOUT, OPT_MEASURE, OPT_BACK}};
+static void opt_build(void) {
+	opt_n = 0;
+	for (int i = 0; i < 20 && opt_n < OPT_COUNT; i++) {
+		opt_map[opt_n++] = OPT_TAB_ROWS[opt_tab][i];
+		if (OPT_TAB_ROWS[opt_tab][i] == OPT_BACK)
+			break;
+	}
+}
+static int opt_id(int row) { return row >= 0 && row < opt_n ? opt_map[row] : OPT_BACK; }
+static int opt_row(int id) {
+	for (int t = 0; t < OPT_TABS; t++) // (its tab)
+		for (int i = 0; i < 20; i++) {
+			if (OPT_TAB_ROWS[t][i] == id && id != OPT_BACK)
+				opt_tab = t;
+			if (OPT_TAB_ROWS[t][i] == OPT_BACK)
+				break;
+		}
+	opt_build();
+	for (int i = 0; i < opt_n; i++)
+		if (opt_map[i] == id)
+			return i;
+	return 0;
+}
 
 static Settings settings = {8, 10, 1, 2, 5, 0, 0, 0, 0, 2, PERF_LOW, 0, FPS_SMOOTH, RES_544_352, CONTROLS_SHOULDERS, 0, 1, 65, 65, 1, 1, 1, 0,
-                            POST_UPSCALE_BILINEAR, 0, 0}; // (compass on; Low, smoothed: to start on the Vita; 544 x 352 at most, dynamic)
+                            POST_UPSCALE_BILINEAR, 0}; // (compass on; Low, smoothed: to start on the Vita; 544 x 352 at most, dynamic)
 
 // Favourites (Skyrim's): spells, shouts and powers, weapons - marked with SQUARE in the Magic and Inventory menus; D-pad
 // left / right step through those that hand can hold, held open a short list of them all. By name, kept with the game
@@ -78,6 +118,18 @@ int menu_is_favorite(int kind, const char *name) {
 	return 0;
 }
 
+// The favourite spells' effects read in now (at a save's load, when one is marked), not when D-pad left / right first
+// brings one to a hand mid-fight (each effect a file read and its textures' upload: the first switch's stutter)
+static void warm_favorite_spells(void) {
+	for (int i = 0; i < FAV_MAX && fav_kind[i]; i++)
+		if (fav_kind[i] == FAV_SPELL)
+			for (int sp = 0; sp < magic_count(); sp++)
+				if (fav_name_hash(magic_name(sp)) == fav_hash[i]) {
+					fxm_warm_spell(magic_key(sp));
+					break;
+				}
+}
+
 void menu_toggle_favorite(int kind, const char *name) {
 	const uint32_t h = fav_name_hash(name);
 	for (int i = 0; i < FAV_MAX; i++)
@@ -91,6 +143,8 @@ void menu_toggle_favorite(int kind, const char *name) {
 	for (int i = 0; i < FAV_MAX; i++)
 		if (!fav_kind[i]) {
 			fav_hash[i] = h, fav_kind[i] = (uint8_t)kind;
+			if (kind == FAV_SPELL)
+				warm_favorite_spells();
 			ui_notice_now("Added to favorites", "Added to favorites", 1.5f);
 			return;
 		}
@@ -158,6 +212,7 @@ void menu_load_favorites(const uint32_t *hash, const uint8_t *kind) { // (NULL: 
 		memcpy(fav_hash, hash, sizeof(fav_hash)), memcpy(fav_kind, kind, sizeof(fav_kind));
 	else
 		memset(fav_hash, 0, sizeof(fav_hash)), memset(fav_kind, 0, sizeof(fav_kind));
+	warm_favorite_spells();
 }
 
 // The buttons an action can be on, and what the game reads each action as
@@ -223,10 +278,43 @@ static char journal_quest[JOURNAL_ROWS][48]; // (the Quests page: the not-done q
 static int journal_row[JOURNAL_ROWS], journal_rows, journal_back;
 static const char *const PERFORMANCE[PERF_LEVELS] = {"Ultra Low", "Low", "Medium", "High"};
 static const char *const FRAME_RATES[3] = {"60", "30", "Smoothed 22-60"};
-static const int RESOLUTIONS[RES_COUNT][2] = {{424, 240}, {480, 272}, {640, 368}, {720, 448}, {544, 304}, {544, 352}, {640, 352}};
+static const int RESOLUTIONS[RES_COUNT][2] = {{424, 240}, {480, 272}, {640, 368}, {720, 448}, {544, 304}, {544, 352}, {640, 352}, {960, 544}};
 static const char *const RESOLUTION_NAMES[RES_COUNT] = {"424 x 240", "480 x 272 (PSP)", "640 x 368", "720 x 448", "544 x 304",
-                                                        "544 x 352", "640 x 352"};
+                                                        "544 x 352", "640 x 352", "960 x 544 (the screen's own)"};
 static int measure_asked;  // (Options' Measure: taken by main.c - menu_take_measure)
+// Options' Mode (beta-4): the frame rate, the detail and draw distance, the resolution and the dynamic resolution set
+// together - Performance for the frame rate, Quality for the resolution and the distance (testers' two complaints);
+// Custom when they've been set otherwise
+enum { MODE_PERFORMANCE, MODE_QUALITY, MODE_CUSTOM };
+static const char *const MODE_NAMES[3] = {"Performance", "Quality", "Custom"};
+static const int MODE_SET[2][4] = { // (frame rate, performance, resolution, dynamic resolution)
+#ifdef OPENSKY_NATIVE // (the native build, Dec 16: three sizes - 544 x 352, 720 x 448 and the screen's own)
+	{FPS_SMOOTH, PERF_LOW, RES_720, 1},
+	{FPS_30, PERF_HIGH, RES_960, 1},
+#else
+	{FPS_SMOOTH, PERF_LOW, RES_544_352, 1},
+	{FPS_30, PERF_HIGH, RES_720, 1},
+#endif
+};
+// What each build offers (Dec 16: the native build's three sizes; its frame rate 30 or smoothed). A size or rate
+// saved by the other build (the settings file is shared) comes in as the nearest offered
+static int offered_resolution(int r) {
+#ifdef OPENSKY_NATIVE
+	return r == RES_720 || r == RES_960 || r == RES_544_352 ? r : r == RES_640 ? RES_720 : RES_544_352;
+#else
+	return r == RES_960 ? RES_720 : r;
+#endif
+}
+static int offered_frame_rate(int f) {
+#ifdef OPENSKY_NATIVE
+	return f == FPS_60 ? FPS_SMOOTH : f;
+#else
+	return f;
+#endif
+}
+
+static int current_mode(void);
+
 static int livearea_asked; // (Options' "Use this view for the LiveArea": taken by main.c)
 static int msaa_running;   // (whether 2x MSAA was on as the graphics started: main.c - menu_set_msaa_running)
 static const char *const UPSCALER_NAMES[2] = {"Off", "Bilinear"}; // (FSR 1.0: gone - 70 ms a frame on the Vita)
@@ -301,7 +389,6 @@ static void apply(void) {
 	sfx_set_volume(settings.voice_volume / 10.0f); // (sound effects follow the voice volume)
 	ui_set_subtitles(settings.subtitles);
 	post_set_enabled(settings.post);
-	post_set_motion_blur(settings.motion_blur);
 	post_set_upscaler(settings.upscaler);
 	ui_set_prompt_button(menu_action_glyph(ACT_ACTIVATE)); // ("(O) Search", as Activate is mapped)
 	post_set_resolution(RESOLUTIONS[settings.resolution][0], RESOLUTIONS[settings.resolution][1]);
@@ -312,19 +399,23 @@ static int clampi(int v, int lo, int hi) {
 }
 
 static void save(void) {
-	char text[1400];
+	char text[1800];
 	int n = snprintf(text, sizeof(text),
 	                 "music_volume=%d\nvoice_volume=%d\nsubtitles=%d\nstair_bounce=%d\nlook_speed=%d\ninvert_look=%d\n"
 	                 "bloom=%d\ndebug_controls=%d\nthird_person=%d\ndifficulty=%d\nperformance_level=%d\nreadout=%d\n"
 	                 "frame_rate=%d\nresolution_width=%d\ncontrols=%d\nrear_touch=%d\ncompass=%d\n"
-	                 "fov_first=%d\nfov_third=%d\ncrosshair=%d\nquest_markers=%d\nbar_fade=%d\nmsaa=%d\nupscaler=%d\nmotion_blur=%d\n"
+	                 "fov_first=%d\nfov_third=%d\ncrosshair=%d\nquest_markers=%d\nbar_fade=%d\nmsaa=%d\nupscaler=%d\n"
 	                 "resolution_height=%d\ndynamic_resolution=%d\n",
 	                 settings.music_volume, settings.voice_volume, settings.subtitles, settings.stair_bounce,
 	                 settings.look_speed, settings.invert_look, settings.post, settings.debug, settings.third_person,
 	                 settings.difficulty, settings.performance, settings.readout, settings.frame_rate,
 	                 RESOLUTIONS[settings.resolution][0], settings.controls, settings.rear_touch, settings.compass,
-	                 settings.fov_first, settings.fov_third, settings.hud_crosshair, settings.hud_markers, settings.hud_bar_fade, settings.msaa, settings.upscaler, settings.motion_blur,
+	                 settings.fov_first, settings.fov_third, settings.hud_crosshair, settings.hud_markers, settings.hud_bar_fade, settings.msaa, settings.upscaler,
 	                 RESOLUTIONS[settings.resolution][1], settings.dynres);
+	n += snprintf(text + n, sizeof(text) - n, "grass=%d\ngrass_reach=%d\ntree_detail=%d\npeople_reach=%d\nobject_reach=%d\n"
+	              "smoke=%d\nsun_rays=%d\nsharp_textures=%d\nkillmoves=%d\n", settings.gfx_grass, settings.gfx_grass_reach, settings.gfx_trees,
+	              settings.gfx_people, settings.gfx_objects, settings.gfx_smoke, settings.gfx_sun_rays, settings.gfx_textures,
+	              settings.killmoves);
 	for (int a = 0; a < ACT_COUNT && n < (int)sizeof(text) - 40; a++)
 		n += snprintf(text + n, sizeof(text) - n, "bind_%s=%d\n", ACTION_KEY[a], settings.bind[a]);
 	if (n > (int)sizeof(text) - 1)
@@ -389,7 +480,6 @@ static void load(void) {
 				if (RESOLUTIONS[r][0] == RESOLUTIONS[settings.resolution][0] && RESOLUTIONS[r][1] == v)
 					settings.resolution = r;
 		}
-		else if (sscanf(line, "motion_blur=%d", &v) == 1) settings.motion_blur = !!v;
 		else if (sscanf(line, "resolution_width=%d", &v) == 1) { // (by its width: new sizes don't shift it)
 			settings.resolution = v > 720 ? RES_720 : RES_480; // (a size no longer offered: the nearest)
 			for (int r = 0; r < RES_COUNT; r++)
@@ -400,12 +490,26 @@ static void load(void) {
 			settings.resolution = old[clampi(v, 0, 3)];
 		}
 		else if (sscanf(line, "readout=%d", &v) == 1) settings.readout = !!v;
+		else if (sscanf(line, "grass=%d", &v) == 1) settings.gfx_grass = clampi(v, 0, 2);
+		else if (sscanf(line, "grass_reach=%d", &v) == 1) settings.gfx_grass_reach = clampi(v, 0, 2);
+		else if (sscanf(line, "tree_detail=%d", &v) == 1) settings.gfx_trees = clampi(v, 0, 2);
+		else if (sscanf(line, "people_reach=%d", &v) == 1) settings.gfx_people = clampi(v, 0, 2);
+		else if (sscanf(line, "object_reach=%d", &v) == 1) settings.gfx_objects = clampi(v, 0, 2);
+		else if (sscanf(line, "smoke=%d", &v) == 1) settings.gfx_smoke = !!v;
+		else if (sscanf(line, "sun_rays=%d", &v) == 1) settings.gfx_sun_rays = clampi(v, 0, 2);
+		else if (sscanf(line, "sharp_textures=%d", &v) == 1) settings.gfx_textures = !!v;
+		else if (sscanf(line, "killmoves=%d", &v) == 1) settings.killmoves = !!v;
 
 	}
 	free(buf);
+	settings.resolution = offered_resolution(settings.resolution); // (as this build offers them)
+	settings.frame_rate = offered_frame_rate(settings.frame_rate);
 }
 
 void menu_init(void) {
+	settings.gfx_grass = 2, settings.gfx_grass_reach = 1, settings.gfx_trees = 1, settings.gfx_people = 1;
+	settings.killmoves = 1; // (Skyrim's default: on)
+	settings.gfx_objects = 1, settings.gfx_smoke = 1, settings.gfx_sun_rays = 2, settings.gfx_textures = 1;
 	load();
 	apply();
 }
@@ -624,7 +728,7 @@ static void show_list(const char *title, const char *const *items, int total) {
 		first = 0;
 	static char titled[128]; // (longer than fits: where you are in it, "Options  3 / 16")
 	if (total > MENU_ROWS && title) {
-		snprintf(titled, sizeof(titled), "%.70s   %d / %d", title, selected + 1, total);
+		snprintf(titled, sizeof(titled), "%.70s%s%d / %d", title, strchr(title, ':') ? "   " : ": ", selected + 1, total);
 		title = titled;
 	}
 	ui_menu(title, items + first, total - first < MENU_ROWS ? total - first : MENU_ROWS, selected - first);
@@ -1077,7 +1181,21 @@ void menu_open_alchemy(void) {
 	open_page(PAGE_ALCHEMY);
 }
 
+static int first_main(const char *const *names, int n) {
+	for (int i = 0; i < n; i++)
+		if (quests_is_main(names[i]))
+			return i;
+	return -1;
+}
+static int first_side(const char *const *names, int n) {
+	for (int i = 0; i < n; i++)
+		if (!quests_is_main(names[i]))
+			return i;
+	return -1;
+}
+
 static void show(void) {
+	ui_pause(NULL); // (the pause menu's panel: its page only)
 	static char lines[OPT_COUNT][64];
 	static const char *items[OPT_COUNT];
 	if (poison_item >= 0) { // (the weapon to put a poison on)
@@ -1126,11 +1244,21 @@ static void show(void) {
 		show_saves();
 		return;
 	}
+	if (page == PAGE_MAIN || page == PAGE_WAIT) { // (back from the inventory: its list taken down - it stayed drawn over the
+		ui_inventory(NULL);                       //  main page, and the next O, the main page's, closed the menu)
+		preview_set(-1);
+	}
 	if (page == PAGE_MAIN) {
 		static char camera[48];
 		snprintf(camera, sizeof(camera), "Camera|< %s >", settings.third_person ? "Third person" : "First person");
 		const char *main_items[MAIN_COUNT] = {"Resume", "Inventory", "Magic", "Skills", "Map", "Quests", "Wait", "Save game", "Load game",
 		                                      "Options", camera, "Quit game"};
+		const SkillState *st = skills_state();
+		static char status[64];
+		snprintf(status, sizeof(status), "Carry Weight %.0f/%.0f     Gold %d", carried_now, carry_max, items_gold());
+		const UiPause pv = {st->player_level > 0 ? st->player_level : 1, skills_player_progress(),
+		                    interior_place(), "X:Select|O:Back|R STICK:Turn", status};
+		ui_pause(&pv);
 		ui_menu("Paused", main_items, MAIN_COUNT, selected);
 		return;
 	}
@@ -1152,7 +1280,7 @@ static void show(void) {
 			if (r >= 0) {
 				const int l = magic_hand(HAND_LEFT) == r, rh = magic_hand(HAND_RIGHT) == r;
 				snprintf(lines_m[i], 72, "%s%s|%s", magic_name(r), menu_is_favorite(FAV_SPELL, magic_name(r)) ? " *" : "",
-				         l && rh ? "Both hands" : l ? "Left hand" : rh ? "Right hand" : i == selected ? "L left, R right" : "");
+				         l && rh ? "Both hands" : l ? "Left hand" : rh ? "Right hand" : "");
 			} else if (r <= ROW_OTHER) {
 				snprintf(lines_m[i], 72, "%s|Can't be cast yet", magic_other(ROW_OTHER - r));
 			} else if (r == ROW_POWER) {
@@ -1181,14 +1309,18 @@ static void show(void) {
 		if (r >= 0)
 			snprintf(title_m, sizeof(title_m), "Magic: %.38s", magic_detail(r));
 		else if (r <= ROW_SHOUT && r > ROW_OTHER)
-			snprintf(title_m, sizeof(title_m), "Shout: X to ready, hold SELECT for more words");
+			snprintf(title_m, sizeof(title_m), "Magic: Shout");
 		else if (r == ROW_POWER || r == ROW_BEAST)
-			snprintf(title_m, sizeof(title_m), "Power: once a day (X to ready, SELECT)");
+			snprintf(title_m, sizeof(title_m), "Magic: Power, once a day");
 		else
 			snprintf(title_m, sizeof(title_m), "Magic");
 		show_list(title_m, items_m, n);
-		if (r >= 0 || r == ROW_POWER) // (the favourites: how they're marked and used - in the title it ran past the box)
-			ui_menu_note("[] Favorite: D-pad left / right then steps through your favorites; hold it for the list");
+		// (the buttons, in Skyrim's words, along the bottom - the long notes read as instructions)
+		ui_menu_hints(r >= 0 ? "L:Left Hand|R:Right Hand|[]:Favorite|O:Back"
+		              : r <= ROW_SHOUT && r > ROW_OTHER ? "X:Equip|[]:Favorite|SELECT:Shout|O:Back"
+		              : r == ROW_POWER || r == ROW_BEAST ? "X:Equip|[]:Favorite|O:Back" : "X:Select|O:Back");
+		if (r <= ROW_SHOUT && r > ROW_OTHER)
+			ui_menu_runes(shouts_words(ROW_SHOUT - r, shouts_learned(ROW_SHOUT - r) > 0 ? shouts_learned(ROW_SHOUT - r) : 1));
 		if (r <= ROW_SHOUT && r > ROW_OTHER) { // (Skyrim's words for the shout, and its words' meanings learned so far)
 			const int j = ROW_SHOUT - r, w = shouts_learned(j);
 			static char note[320];
@@ -1276,18 +1408,23 @@ static void show(void) {
 		}
 		preview_set(it >= 0 ? items_model(it) : -1);
 		float charge_left = 1.0f;
-		v.hints = preview_inspecting() ? "Stick / D-pad: turn it   O Back"
-		          : inv_focus == 1 ? (it >= 0 && items_usable(it) ? "X Use  /\\ Drop  SELECT Drop all  O Back"
-		                         : it >= 0 && items_type(it) == IT_BOOK ? "X Read  /\\ Drop  SELECT Drop all  O Back"
-		                         : it >= 0 && items_is_poison(it) ? "X Apply to a weapon  /\\ Drop  O Back"
+		// (the buttons in Skyrim's own words: $Equip, $Drop, Right Hand / Left Hand, $Favorite...; the stick turns the item)
+		const int turns = it >= 0 && items_model(it) >= 0;
+		static char hints[128];
+		const char *h = preview_inspecting() ? "R STICK:Turn|O:Back"
+		          : inv_focus == 1 ? (it >= 0 && items_usable(it) ? "X:Use|/\\:Drop|SELECT:Drop All|O:Back"
+		                         : it >= 0 && items_type(it) == IT_BOOK ? "X:Read|/\\:Drop|SELECT:Drop All|O:Back"
+		                         : it >= 0 && items_is_poison(it) ? "X:Apply|/\\:Drop|O:Back"
 		                         : it >= 0 && items_type(it) == IT_WEAP && items_charge(it, &charge_left) && charge_left < 0.999f
-		                           ? "X Right hand  [] Left hand  /\\ Drop  SELECT Recharge  O Back"
-		                         : it >= 0 && (items_type(it) == IT_WEAP || items_scroll(it)) ? "X Right hand  [] Left hand  /\\ Drop  O Back"
-		                         : it >= 0 && equip_wearable(it) ? (equip_worn(it) ? "X Unequip  /\\ Drop  SELECT Drop all  O Back"
-		                                                                             : "X Equip  /\\ Drop  SELECT Drop all  O Back")
-		                         : it >= 0 && items_model(it) >= 0 ? "[] Inspect  /\\ Drop one  SELECT Drop all  O Back"
-		                         : it >= 0 ? "/\\ Drop one  SELECT Drop all  O Back  L/R Category" : "O Back    L/R Category")
-		                         : "X Select    O Back    L/R Category";
+		                           ? "X:Right Hand|[]:Left Hand|/\\:Drop|SELECT:Recharge|O:Back"
+		                         : it >= 0 && (items_type(it) == IT_WEAP || items_scroll(it)) ? "X:Right Hand|[]:Left Hand|/\\:Drop|O:Back"
+		                         : it >= 0 && equip_wearable(it) ? (equip_worn(it) ? "X:Unequip|/\\:Drop|SELECT:Drop All|O:Back"
+		                                                                             : "X:Equip|/\\:Drop|SELECT:Drop All|O:Back")
+		                         : it >= 0 && items_model(it) >= 0 ? "[]:Inspect|/\\:Drop|SELECT:Drop All|O:Back"
+		                         : it >= 0 ? "/\\:Drop|SELECT:Drop All|O:Back" : "O:Back|L / R:Category")
+		                         : "X:Select|O:Back|L / R:Category";
+		snprintf(hints, sizeof(hints), "%s%s", h, turns && inv_focus == 1 && !preview_inspecting() ? "|R STICK:Turn" : "");
+		v.hints = hints;
 		snprintf(status, sizeof(status), "Carry Weight %.0f/%.0f    Gold %d", carried_now, carry_max, items_gold());
 		v.status = status;
 		ui_menu(NULL, NULL, 0, 0);
@@ -1301,8 +1438,7 @@ static void show(void) {
 		const int row = page == PAGE_CONTAINER && !cont_store ? selected - 1 : selected;
 		const int it = page == PAGE_CONTAINER && cont_store ? (selected < store_rows() ? store_list[selected] : -1)
 		             : row >= 0 && row < cont_n ? cont_items[row] : -1;
-		preview_place(1);
-		preview_set(it >= 0 ? items_model(it) : -1);
+		preview_set(it >= 0 ? items_model(it) : -1); // (where the inventory shows one: the same layout now)
 	}
 	if (page == PAGE_CRAFT) {
 		static char rows[1201][96];
@@ -1410,14 +1546,27 @@ static void show(void) {
 	if (page == PAGE_QUESTS) { // the journal: each quest begun, what to do next
 		// (a quest's name and how it stands on one row, what to do next on the row under it: on one
 		// row a long objective ran over the name)
-		static char rows[QUEST_COUNT * 2 + 1][128];
-		static const char *row_items[QUEST_COUNT * 2 + 1];
+		static char rows[QUEST_COUNT * 2 + 3][128];
+		static const char *row_items[QUEST_COUNT * 2 + 3];
 		const char *names[QUEST_COUNT], *objectives[QUEST_COUNT];
 		int done[QUEST_COUNT];
 		const int n = quests_journal(names, objectives, done, QUEST_COUNT);
-		int k = 0;
+		int k = 0, mains = 0;
 		journal_rows = 0;
+		for (int i = 0; i < n; i++)
+			mains += quests_is_main(names[i]);
+		// (beta-4: the main quest's first under its heading, the rest under theirs - one list mixed them, and an
+		// open side quest read as a step of the main line missed. Which are main: their records' type, quests.txt)
+		for (int pass = 0; pass < 2; pass++)
 		for (int i = 0; i < n; i++) {
+			if (mains && quests_is_main(names[i]) != !pass)
+				continue;
+			if (!mains && pass)
+				break;
+			if (mains && (pass ? i == first_side(names, n) : i == first_main(names, n))) {
+				snprintf(rows[k], sizeof(rows[0]), "%s", pass ? "--- Other quests ---" : "--- Main quest ---");
+				row_items[k] = rows[k], k++;
+			}
 			// (Skyrim's journal: X sets a quest active or inactive - only the active ones' markers shown)
 			snprintf(rows[k], sizeof(rows[0]), "%s|%s", names[i], done[i] ? T_GMST_00017026_DATA0 : quests_is_active(names[i]) ? "Active" : "Inactive");
 			if (journal_rows < JOURNAL_ROWS && !done[i])
@@ -1457,9 +1606,13 @@ static void show(void) {
 		snprintf(rows[n], sizeof(rows[0]), n ? "Done" : barter_sell ? "(nothing they'd buy)|Done" : "(sold out)|Done");
 		row_items[n] = rows[n];
 		static char title[128];
-		snprintf(title, sizeof(title), "%s %.28s   You %d, %.20s %d gold   R/\\: %s", barter_sell ? "Sell to" : "Buy from",
-		         barter_name, items_gold(), barter_name, barter_gold(), barter_sell ? "buy" : "sell");
+		snprintf(title, sizeof(title), "%.28s: %s    Your gold %d    %.20s's gold %d", barter_name, barter_sell ? "Selling" : "Buying",
+		         items_gold(), barter_name, barter_gold());
 		show_list(title, row_items, n + 1);
+		ui_menu_hints(barter_sell ? "X:Sell|[]:Sell All|/\\:Buy|O:Back" : "X:Buy|[]:Buy All|/\\:Sell|O:Back");
+		if (selected < n) { // (the highlighted one, turning beside the list)
+			preview_set(items_model(barter_items[selected]));
+		}
 		return;
 	}
 	if (page == PAGE_POCKETS) {
@@ -1479,6 +1632,7 @@ static void show(void) {
 		for (int i = 0; i <= cont_n; i++)
 			row_items[i] = rows[i];
 		show_list(container_title, row_items, cont_n + 1);
+		ui_menu_hints("X:Steal|O:Leave");
 		return;
 	}
 	if (page == PAGE_CONTAINER && cont_store) {
@@ -1496,15 +1650,16 @@ static void show(void) {
 		snprintf(rows[n], sizeof(rows[0]), "Close");
 		row_items[n] = rows[n];
 		static char title[80];
-		snprintf(title, sizeof(title), "Store in %.40s: X all, [] one", container_title);
+		snprintf(title, sizeof(title), "%.40s: Storing", container_title);
 		show_list(title, row_items, n + 1);
+		ui_menu_hints("X:Store All|[]:Store One|O:Back");
 		return;
 	}
 	if (page == PAGE_CONTAINER) {
 		static char rows[CONTAINER_LIST + 2][64];
 		static const char *row_items[66];
 		const int n = container_rows();
-		snprintf(rows[0], sizeof(rows[0]), n > 1 ? "Take all|TRIANGLE   L/R: store" : "(empty)|L/R: store");
+		snprintf(rows[0], sizeof(rows[0]), n > 1 ? "Take all" : "(empty)");
 		for (int i = 0; i < cont_n; i++) {
 			char name[56];
 			snprintf(name, sizeof(name), cont_counts[i] > 1 ? "%s (%d)" : "%s", items_name(cont_items[i]), cont_counts[i]);
@@ -1514,6 +1669,7 @@ static void show(void) {
 		for (int i = 0; i <= n; i++)
 			row_items[i] = rows[i];
 		show_list(container_title, row_items, n + 1);
+		ui_menu_hints(n > 1 ? "X:Take|/\\:Take All|L / R:Store|O:Close" : "L / R:Store|O:Close");
 		return;
 	}
 	snprintf(lines[OPT_MUSIC], 64, "Music volume|< %d >", settings.music_volume);
@@ -1527,8 +1683,9 @@ static void show(void) {
 	snprintf(lines[OPT_FXAA], 64, "Smooth edges (2x MSAA)|< %s >", settings.msaa == msaa_running ? (settings.msaa ? "On" : "Off")
 	                                                              : settings.msaa ? "On after a restart" : "Off after a restart");
 	snprintf(lines[OPT_FSR], 64, "Upscaler|< %s >", UPSCALER_NAMES[settings.upscaler]);
-	snprintf(lines[OPT_MOTION], 64, "Motion blur when turning|< %s >", settings.motion_blur ? "On" : "Off");
 	snprintf(lines[OPT_DIFFICULTY], 64, "Difficulty|< %s >", DIFFICULTY[settings.difficulty]);
+	snprintf(lines[OPT_KILLMOVES], 64, "Killmoves|< %s >", settings.killmoves ? "On" : "Off");
+	snprintf(lines[OPT_MODE], 64, "Mode|< %s >", MODE_NAMES[current_mode()]);
 	snprintf(lines[OPT_PERFORMANCE], 64, "Detail & Draw Distance|< %s >", PERFORMANCE[settings.performance]);
 	snprintf(lines[OPT_FRAME_RATE], 64, "Frame rate|< %s >", FRAME_RATES[settings.frame_rate]);
 	snprintf(lines[OPT_RESOLUTION], 64, "Resolution|< %s >", RESOLUTION_NAMES[settings.resolution]);
@@ -1547,14 +1704,48 @@ static void show(void) {
 	snprintf(lines[OPT_BAR_FADE], 64, "Bars fade when full|< %s >", settings.hud_bar_fade ? "On" : "Off");
 	snprintf(lines[OPT_READOUT], 64, "Performance readout|< %s >", settings.readout ? "On" : "Off");
 	snprintf(lines[OPT_BACK], 64, "Back");
-	for (int i = 0; i < OPT_COUNT; i++)
-		items[i] = lines[i];
-	show_list("Options", items, OPT_COUNT); // (a window of them: more than fit)
+	snprintf(lines[OPT_ADVANCED], 64, "Advanced graphics|X");
+	static const char *const REACH3[3] = {"Near", "Normal", "Far"}, *const GRASS3[3] = {"Off", "Half", "Full"},
+	                         *const RAYS3[3] = {"Off", "Soft", "Full"};
+	snprintf(lines[OPT_GRASS], 64, "Grass|< %s >", GRASS3[settings.gfx_grass]);
+	snprintf(lines[OPT_GRASS_REACH], 64, "Grass distance|< %s >", REACH3[settings.gfx_grass_reach]);
+	snprintf(lines[OPT_TREES], 64, "Tree detail|< %s >", REACH3[settings.gfx_trees]);
+	snprintf(lines[OPT_PEOPLE], 64, "People distance|< %s >", REACH3[settings.gfx_people]);
+	snprintf(lines[OPT_OBJECTS], 64, "Object distance|< %s >", REACH3[settings.gfx_objects]);
+	snprintf(lines[OPT_SMOKE], 64, "Chimney smoke|< %s >", settings.gfx_smoke ? "On" : "Off");
+	snprintf(lines[OPT_SUN_RAYS], 64, "Sun rays|< %s >", RAYS3[settings.gfx_sun_rays]);
+	snprintf(lines[OPT_TEXTURES], 64, "Textures near you|< %s >", settings.gfx_textures ? "Sharp" : "Standard");
+	opt_build();
+	for (int i = 0; i < opt_n; i++)
+		items[i] = lines[opt_map[i]];
+	show_list("Options", items, opt_n); // (a window of them: more than fit)
+	ui_menu_tabs(OPT_TAB_NAMES, opt_tab);
+	static const struct { int id; const char *note; } NOTES[] = { // (the card: what the row does, and what it costs)
+		{OPT_MODE, "Performance: the frame rate first. Quality: the full screen and the farthest view, held to 30. Sets the "
+		           "frame rate, detail, resolution and dynamic resolution together (Graphics)."},
+		{OPT_PERFORMANCE, "How far the land, buildings, people and small things are drawn, and how sharp the textures are."},
+		{OPT_DYNRES, "The world drawn a little smaller in the moments the Vita can't keep up, back to full size as it can."},
+		{OPT_GRASS, "Skyrim's grass about you. Half draws every other clump: most of the look for half the cost."},
+		{OPT_GRASS_REACH, "How far out the grass grows. Farther costs frames in meadows and forests."},
+		{OPT_TREES, "How far trees and buildings keep their full models before their distant ones take over."},
+		{OPT_PEOPLE, "How far off people and creatures are drawn. Nearer helps busy towns."},
+		{OPT_OBJECTS, "How far small things are drawn: barrels, crates, plants, rocks, clutter."},
+		{OPT_SMOKE, "The smoke from chimneys, forges and campfires."},
+		{OPT_SUN_RAYS, "The sun's glare and rays when you look toward it. Soft is fainter; Full is as on Quality."},
+		{OPT_TEXTURES, "Sharp: the textures right around you raised to full size while video memory allows. Standard saves memory."},
+		{OPT_MEASURE, "Back to the game for 15 seconds, then the frame times here are written to the log."},
+		{OPT_FXAA, "The Vita's own edge smoothing. Takes effect the next time the game starts."},
+		{OPT_POST, "Skyrim's bloom and its colour grading of each place and weather."},
+	};
+	for (size_t i = 0; i < sizeof(NOTES) / sizeof(NOTES[0]); i++)
+		if (NOTES[i].id == opt_id(selected))
+			ui_menu_note(NOTES[i].note);
+	ui_menu_hints("X:Change|L / R:Tab|O:Back");
 }
 
 // Left/right on an option (dir -1/+1; CROSS cycles forward)
 static void change(int dir) {
-	switch (selected) {
+	switch (opt_id(selected)) {
 	case OPT_MUSIC: settings.music_volume = clampi(settings.music_volume + dir, 0, 10); break;
 	case OPT_VOICE: settings.voice_volume = clampi(settings.voice_volume + dir, 0, 10); break;
 	case OPT_SUBTITLES: settings.subtitles = !settings.subtitles; break;
@@ -1564,16 +1755,31 @@ static void change(int dir) {
 	case OPT_POST: settings.post = !settings.post; break;
 	case OPT_FXAA: settings.msaa = !settings.msaa; break;
 	case OPT_FSR: settings.upscaler = !settings.upscaler; break;
-	case OPT_MOTION: settings.motion_blur = !settings.motion_blur; break;
 	case OPT_DIFFICULTY: settings.difficulty = (settings.difficulty + dir + 6) % 6; break;
+	case OPT_KILLMOVES: settings.killmoves = !settings.killmoves; break;
+	case OPT_MODE: { // (Performance <-> Quality; from Custom, either way)
+		const int m = current_mode() == MODE_CUSTOM ? (dir > 0 ? MODE_PERFORMANCE : MODE_QUALITY) : !current_mode();
+		settings.frame_rate = MODE_SET[m][0], settings.performance = MODE_SET[m][1];
+		settings.resolution = MODE_SET[m][2], settings.dynres = MODE_SET[m][3];
+		break;
+	}
 	case OPT_PERFORMANCE: settings.performance = (settings.performance + dir + PERF_LEVELS) % PERF_LEVELS; break;
+#ifdef OPENSKY_NATIVE
+	case OPT_FRAME_RATE: settings.frame_rate = settings.frame_rate == FPS_30 ? FPS_SMOOTH : FPS_30; break;
+#else
 	case OPT_FRAME_RATE: settings.frame_rate = (settings.frame_rate + dir + 3) % 3; break;
+#endif
 	case OPT_RESOLUTION: { // (in size order: 424, 480, 544 x 304, 544 x 352, 640 x 352, 640 x 368, 720)
-		static const int ORDER[RES_COUNT] = {RES_424, RES_480, RES_544, RES_544_352, RES_640_352, RES_640, RES_720};
+#ifdef OPENSKY_NATIVE
+		static const int ORDER[] = {RES_544_352, RES_720, RES_960};
+#else
+		static const int ORDER[] = {RES_424, RES_480, RES_544, RES_544_352, RES_640_352, RES_640, RES_720};
+#endif
+		const int n = (int)(sizeof(ORDER) / sizeof(ORDER[0]));
 		int at = 0;
-		while (at < RES_COUNT && ORDER[at] != settings.resolution)
+		while (at < n && ORDER[at] != settings.resolution)
 			at++;
-		settings.resolution = ORDER[(at + dir + RES_COUNT) % RES_COUNT];
+		settings.resolution = ORDER[((at < n ? at : 0) + dir + n) % n];
 		break;
 	}
 	case OPT_FOV_FIRST: settings.fov_first = clampi(settings.fov_first + dir * 5, 50, 90); break;
@@ -1586,6 +1792,14 @@ static void change(int dir) {
 	case OPT_CONTROLS: settings.controls = !settings.controls, binds_preset(settings.controls); break; // (the layout's buttons)
 	case OPT_REAR_TOUCH: settings.rear_touch = !settings.rear_touch; break;
 	case OPT_COMPASS: settings.compass = !settings.compass; break;
+	case OPT_GRASS: settings.gfx_grass = (settings.gfx_grass + dir + 3) % 3; break;
+	case OPT_GRASS_REACH: settings.gfx_grass_reach = (settings.gfx_grass_reach + dir + 3) % 3; break;
+	case OPT_TREES: settings.gfx_trees = (settings.gfx_trees + dir + 3) % 3; break;
+	case OPT_PEOPLE: settings.gfx_people = (settings.gfx_people + dir + 3) % 3; break;
+	case OPT_OBJECTS: settings.gfx_objects = (settings.gfx_objects + dir + 3) % 3; break;
+	case OPT_SMOKE: settings.gfx_smoke = !settings.gfx_smoke; break;
+	case OPT_SUN_RAYS: settings.gfx_sun_rays = (settings.gfx_sun_rays + dir + 3) % 3; break;
+	case OPT_TEXTURES: settings.gfx_textures = !settings.gfx_textures; break;
 	default: return;
 	}
 	apply();
@@ -1595,6 +1809,7 @@ static void close_menu(void) {
 	if (open)
 		save();
 	open = 0;
+	ui_pause(NULL);
 	items_set_theft(-1, 0); // (no one's container open now)
 	ui_menu(NULL, NULL, 0, 0);
 	ui_inventory(NULL);
@@ -1773,8 +1988,81 @@ void menu_open_container(int handle, const char *name) {
 	open_page(PAGE_CONTAINER);
 }
 
+// The menus' backdrop (the A + B look the user chose, Dec 19): the pause menu shows you alone on black - turned with the
+// right stick to see your whole armour - and the inventory, magic, skills, quests and options lists a plain dark
+// backdrop with only their 3D item over it; the rest (a container, a talk, barter, waiting) over the world as before
+static float portrait_turn; // (degrees: the right stick)
+
+int menu_showcase_spell(void) {
+	if (!open || page != PAGE_MAGIC || poison_item >= 0 || book_item >= 0)
+		return -1;
+	const int n = magic_rows();
+	const int r = selected >= 0 && selected < n ? mrows[selected] : ROW_BACK;
+	return r >= 0 ? r : -1;
+}
+
+// The Magic menu's showcase (spellfx.h SHOW_*): the chosen row's spell's look - its school, Destruction's by its element
+int menu_showcase(void) {
+	if (!open || page != PAGE_MAGIC || poison_item >= 0 || book_item >= 0)
+		return 0;
+	const int n = magic_rows();
+	const int r = selected >= 0 && selected < n ? mrows[selected] : ROW_BACK;
+	if (r <= ROW_SHOUT && r > ROW_OTHER)
+		return SHOW_SHOUT;
+	if (r == ROW_POWER || r == ROW_BEAST)
+		return SHOW_POWER;
+	const char *name = r >= 0 ? magic_name(r) : r <= ROW_OTHER ? magic_other(ROW_OTHER - r) : NULL;
+	if (!name)
+		return 0;
+	const char *detail = r >= 0 ? magic_detail(r) : "";
+	char low[96];
+	snprintf(low, sizeof(low), "%s %s", name, detail);
+	for (char *c = low; *c; c++)
+		*c = (char)tolower((unsigned char)*c);
+	if (strstr(low, "flame") || strstr(low, "fire") || strstr(low, "incinerate"))
+		return SHOW_FIRE;
+	if (strstr(low, "frost") || strstr(low, "ice") || strstr(low, "freez") || strstr(low, "blizzard"))
+		return SHOW_FROST;
+	if (strstr(low, "spark") || strstr(low, "lightning") || strstr(low, "thunder") || strstr(low, "shock"))
+		return SHOW_SHOCK;
+	if (strstr(low, "restoration") || strstr(low, "heal") || strstr(low, "ward") || strstr(low, "turn undead"))
+		return SHOW_HEAL;
+	if (strstr(low, "illusion") || strstr(low, "muffle") || strstr(low, "calm") || strstr(low, "fury") || strstr(low, "fear") ||
+	    strstr(low, "clairvoyance") || strstr(low, "courage") || strstr(low, "invisib"))
+		return SHOW_ILLUSION;
+	if (strstr(low, "conjuration") || strstr(low, "bound") || strstr(low, "conjure") || strstr(low, "raise") || strstr(low, "summon"))
+		return SHOW_CONJURE;
+	return SHOW_ALTER;
+}
+
+int menu_backdrop(void) {
+	if (!open || poison_item >= 0 || book_item >= 0)
+		return 0;
+	switch (page) {
+	case PAGE_MAIN:
+		return 1;
+	case PAGE_INVENTORY: case PAGE_MAGIC: case PAGE_OPTIONS: case PAGE_QUESTS: case PAGE_SKILLS: case PAGE_SAVE: case PAGE_LOAD:
+	case PAGE_PERKS: case PAGE_KEYS:
+	case PAGE_BARTER: case PAGE_CONTAINER: case PAGE_POCKETS: // (the trades too: their heading, the list, the item turning
+		// beside it - over the world they were a box with a heading too long for the screen, Dec 19)
+		return 2;
+	default:
+		return 0;
+	}
+}
+
+float menu_portrait_turn(void) {
+	return portrait_turn;
+}
+
 int menu_update(const SceCtrlData *pad) {
 	unsigned buttons = pad->buttons;
+	if (open && page == PAGE_MAIN) { // (the right stick turns you round, the whole way; let go, you stay as turned)
+		const int rx = (int)pad->rx - 128;
+		if (abs(rx) > 24)
+			portrait_turn = fmodf(portrait_turn + rx / 128.0f * 4.0f + 360.0f, 360.0f);
+	} else if (!open)
+		portrait_turn = 0.0f;
 	// The left stick works like the d-pad here
 	if (pad->ly < 50) buttons |= SCE_CTRL_UP;
 	if (pad->ly > 206) buttons |= SCE_CTRL_DOWN;
@@ -1936,13 +2224,21 @@ int menu_update(const SceCtrlData *pad) {
 				return MENU_PAUSED;
 			}
 		} else if (preview_inspecting()) { // Looking closely at it: the stick / D-pad turns it; O or [] back
-			preview_turn(((buttons & SCE_CTRL_RIGHT) ? 0.06f : 0.0f) - ((buttons & SCE_CTRL_LEFT) ? 0.06f : 0.0f),
-			             ((buttons & SCE_CTRL_DOWN) ? 0.04f : 0.0f) - ((buttons & SCE_CTRL_UP) ? 0.04f : 0.0f));
+			const int rx = (int)pad->rx - 128, ry = (int)pad->ry - 128;
+			preview_turn(((buttons & SCE_CTRL_RIGHT) ? 0.06f : 0.0f) - ((buttons & SCE_CTRL_LEFT) ? 0.06f : 0.0f) +
+			             (abs(rx) > 24 ? rx / 128.0f * 0.08f : 0.0f),
+			             ((buttons & SCE_CTRL_DOWN) ? 0.04f : 0.0f) - ((buttons & SCE_CTRL_UP) ? 0.04f : 0.0f) +
+			             (abs(ry) > 24 ? ry / 128.0f * 0.05f : 0.0f));
 			if (pressed & (SCE_CTRL_CIRCLE | SCE_CTRL_SQUARE))
 				preview_inspect(0);
 			show();
 			return MENU_PAUSED;
 		} else {
+			{ // (the right stick turns the item round - up / down tips it - without a button: the user's ask, Dec 19)
+				const int rx = (int)pad->rx - 128, ry = (int)pad->ry - 128;
+				if (abs(rx) > 24 || abs(ry) > 24)
+					preview_turn(abs(rx) > 24 ? rx / 128.0f * 0.08f : 0.0f, abs(ry) > 24 ? ry / 128.0f * 0.05f : 0.0f);
+			}
 			if ((pressed & SCE_CTRL_UP) && n)
 				inv_sel = (inv_sel + n - 1) % n;
 			if ((pressed & SCE_CTRL_DOWN) && n)
@@ -2241,7 +2537,7 @@ int menu_update(const SceCtrlData *pad) {
 			binds_preset(settings.controls), apply();
 		else if ((pressed & SCE_CTRL_CIRCLE) || ((pressed & SCE_CTRL_CROSS) && selected == ACT_COUNT + 1)) {
 			save();
-			page = PAGE_OPTIONS, selected = OPT_KEYS;
+			page = PAGE_OPTIONS, selected = opt_row(OPT_KEYS);
 		}
 		show();
 		return MENU_PAUSED;
@@ -2431,7 +2727,7 @@ int menu_update(const SceCtrlData *pad) {
 		return MENU_PAUSED;
 	}
 	int count = page == PAGE_POCKETS ? items_in_container(container_handle, cont_items, cont_counts, CONTAINER_LIST) + 1
-	          : page == PAGE_MAIN ? MAIN_COUNT : page == PAGE_OPTIONS ? OPT_COUNT : page == PAGE_WAIT ? 2
+	          : page == PAGE_MAIN ? MAIN_COUNT : page == PAGE_OPTIONS ? (opt_build(), opt_n) : page == PAGE_WAIT ? 2
 	          : page == PAGE_MAGIC ? magic_rows() : page == PAGE_SKILLS ? skills_rows()
 	          : page == PAGE_CONTAINER ? container_rows() + 1
 	          : page == PAGE_SAVE ? save_count + 1 : page == PAGE_LOAD ? (save_count ? save_count : 1)
@@ -2485,23 +2781,28 @@ int menu_update(const SceCtrlData *pad) {
 		wait_hours = (wait_hours - 1 + (pressed & SCE_CTRL_LEFT ? 23 : 1)) % 24 + 1;
 	int back = (pressed & SCE_CTRL_CIRCLE) || ((pressed & SCE_CTRL_CROSS) && selected == count - 1 && page != PAGE_MAIN &&
 	                                          page != PAGE_OPTIONS && page != PAGE_SAVE && page != PAGE_LOAD);
-	if (page == PAGE_OPTIONS && (pressed & SCE_CTRL_CROSS) && selected == OPT_KEYS) { // (Button mapping: its page)
+	if (page == PAGE_OPTIONS && (pressed & SCE_CTRL_CROSS) && opt_id(selected) == OPT_KEYS) { // (Button mapping: its page)
 		page = PAGE_KEYS, selected = 0;
 		show();
 		return MENU_PAUSED;
 	}
-	if (page == PAGE_OPTIONS && (pressed & SCE_CTRL_CROSS) && selected == OPT_MEASURE) { // (Measure: back to the game, and it runs)
+	if (page == PAGE_OPTIONS && (pressed & SCE_CTRL_CROSS) && opt_id(selected) == OPT_MEASURE) { // (Measure: back to the game, and it runs)
 		measure_asked = 1;
 		close_menu();
 		return MENU_PLAYING;
 	}
-	if (page == PAGE_OPTIONS && (pressed & SCE_CTRL_CROSS) && selected == OPT_LIVEAREA) { // (back to the game: its view, without the menu)
+	if (page == PAGE_OPTIONS && (pressed & SCE_CTRL_CROSS) && opt_id(selected) == OPT_LIVEAREA) { // (back to the game: its view, without the menu)
 		livearea_asked = 1;
 		close_menu();
 		return MENU_PLAYING;
 	}
-	if (page == PAGE_OPTIONS && (pressed & SCE_CTRL_CROSS) && selected == OPT_BACK)
+	if (page == PAGE_OPTIONS && (pressed & SCE_CTRL_CROSS) && opt_id(selected) == OPT_BACK)
 		back = 1;
+	if (page == PAGE_OPTIONS && (pressed & (SCE_CTRL_LTRIGGER | SCE_CTRL_RTRIGGER))) { // (L / R: the tabs)
+		opt_tab = (opt_tab + (pressed & SCE_CTRL_LTRIGGER ? OPT_TABS - 1 : 1)) % OPT_TABS, selected = 0;
+		show();
+		return MENU_PAUSED;
+	}
 	if (back) {
 		if (page == PAGE_OPTIONS || page == PAGE_INVENTORY || page == PAGE_MAGIC || page == PAGE_SKILLS ||
 		    page == PAGE_SAVE || page == PAGE_LOAD) {
@@ -2549,7 +2850,7 @@ int menu_update(const SceCtrlData *pad) {
 				page = PAGE_MAP, map_centre[0] = player_at[0] / CELL_M, map_centre[1] = -player_at[1] / CELL_M,
 				map_local = local_known, local_centre[0] = local_at[0], local_centre[1] = local_at[2]; // (inside: its own map first)
 			else
-				page = PAGE_OPTIONS, selected = 0;
+				page = PAGE_OPTIONS, opt_tab = 0, selected = 0;
 		} else if (page == PAGE_WAIT) {
 			wait_pending = wait_hours, slept = sleeping;
 			close_menu();
@@ -2629,4 +2930,12 @@ int menu_take_livearea(void) {
 
 void menu_set_msaa_running(int on) {
 	msaa_running = on;
+}
+
+static int current_mode(void) {
+	for (int m = 0; m < 2; m++)
+		if (settings.frame_rate == MODE_SET[m][0] && settings.performance == MODE_SET[m][1] &&
+		    settings.resolution == MODE_SET[m][2] && settings.dynres == MODE_SET[m][3])
+			return m;
+	return MODE_CUSTOM;
 }

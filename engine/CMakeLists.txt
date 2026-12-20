@@ -11,8 +11,16 @@ endif()
 project(opensky C)
 include("$ENV{VITASDK}/share/vita.cmake" REQUIRED)
 
+# OPENSKY_NATIVE=ON: the native build - our own sceGxm drawing (skygl/) in place of vitaGL, its own app beside the
+# vitaGL one (OSKY00003, same name, same data and saves on the card). Build it in its own directory:
+#   cmake -S engine -B engine/build-native -DOPENSKY_NATIVE=ON && make -C engine/build-native
+option(OPENSKY_NATIVE "Build the native (no vitaGL) app" OFF)
 set(VITA_APP_NAME "OpenSKY")
-set(VITA_TITLEID  "OSKY00001")
+if(OPENSKY_NATIVE)
+  set(VITA_TITLEID  "OSKY00003")
+else()
+  set(VITA_TITLEID  "OSKY00001")
+endif()
 set(VITA_VERSION  "01.00")
 
 set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wall -O2 -ftree-vectorize -mfpu=neon -mcpu=cortex-a9")
@@ -20,6 +28,9 @@ set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wall -O2 -ftree-vectorize -mfpu=neon -mcpu=
 add_executable(${PROJECT_NAME}
   src/main.c
   src/livearea.c
+  src/mainthread.c
+  src/gxmnative.c
+  src/carriage.c
   src/dtree.c
   src/sktex.c
   src/skmesh.c
@@ -40,10 +51,13 @@ add_executable(${PROJECT_NAME}
   src/wordfx.c
   src/actors.c
   src/fish.c
+  src/grass.c
   src/vitals.c
   src/skills.c
   src/magic.c
   src/spellfx.c
+  src/fxmodel.c
+  src/bodyart.c
   src/doors.c
   src/items.c
   src/loot.c
@@ -75,6 +89,7 @@ add_executable(${PROJECT_NAME}
   src/gametext.c
   src/equip.c
   src/preview.c
+  src/loadscreen.c
   src/worlds.c
   src/races.c
   src/activators.c
@@ -105,18 +120,40 @@ add_executable(${PROJECT_NAME}
 #    uniform pool (+ a usage counter)
 # To rebuild: git -C third_party/vitaGL apply ../../patches/vitagl.patch
 #             make -C third_party/vitaGL NO_SPLASHSCREEN=1 HAVE_SHADER_CACHE=1 libvitaGL.a
-set(VITAGL_LIB "${CMAKE_SOURCE_DIR}/../third_party/vitaGL/libvitaGL.a")
-if(NOT EXISTS ${VITAGL_LIB})
-  message(FATAL_ERROR "Build vitaGL first (see the comment above VITAGL_LIB in engine/CMakeLists.txt)")
-endif()
-
 target_compile_definitions(${PROJECT_NAME} PRIVATE TITLE_ID="${VITA_TITLEID}")
 
-target_link_libraries(${PROJECT_NAME}
-  ${VITAGL_LIB} vitashark SceShaccCgExt mathneon taihen_stub SceShaccCg_stub
-  SceKernelDmacMgr_stub SceCommonDialog_stub SceGxm_stub SceDisplay_stub ScePower_stub SceTouch_stub
-  SceAppMgr_stub SceCtrl_stub SceAudio_stub SceRtc_stub stdc++ m c
-)
+if(OPENSKY_NATIVE)
+  # skygl/vitaGL.h found before the SDK's: the game's sources unchanged; the shaders from the set the vitaGL build
+  # recorded (engine/shaderset/: tools/shaderset_collect.sh), packed into the VPK
+  target_sources(${PROJECT_NAME} PRIVATE skygl/skygl.c)
+  target_include_directories(${PROJECT_NAME} BEFORE PRIVATE ${CMAKE_SOURCE_DIR}/skygl)
+  target_compile_definitions(${PROJECT_NAME} PRIVATE OPENSKY_NATIVE=1)
+  target_link_libraries(${PROJECT_NAME}
+    mathneon taihen_stub
+    SceKernelDmacMgr_stub SceCommonDialog_stub SceGxm_stub SceDisplay_stub ScePower_stub SceTouch_stub
+    SceAppMgr_stub SceCtrl_stub SceAudio_stub SceRtc_stub stdc++ m c
+  )
+  file(GLOB SHADERSET_FILES ${CMAKE_SOURCE_DIR}/shaderset/*.gxp)
+  set(SHADERSET_VPK_FILES "")
+  foreach(f ${SHADERSET_FILES})
+    get_filename_component(n ${f} NAME)
+    list(APPEND SHADERSET_VPK_FILES FILE ${f} shaderset/${n})
+  endforeach()
+else()
+  set(VITAGL_LIB "${CMAKE_SOURCE_DIR}/../third_party/vitaGL/libvitaGL.a")
+  if(NOT EXISTS ${VITAGL_LIB})
+    message(FATAL_ERROR "Build vitaGL first (see the comment above VITAGL_LIB in engine/CMakeLists.txt)")
+  endif()
+  # (every shader compiled is recorded for the native build: src/shaderset.c)
+  target_sources(${PROJECT_NAME} PRIVATE src/shaderset.c)
+  target_link_options(${PROJECT_NAME} PRIVATE "-Wl,--wrap=glShaderSource,--wrap=glCompileShader")
+  target_link_libraries(${PROJECT_NAME}
+    ${VITAGL_LIB} vitashark SceShaccCgExt mathneon taihen_stub SceShaccCg_stub
+    SceKernelDmacMgr_stub SceCommonDialog_stub SceGxm_stub SceDisplay_stub ScePower_stub SceTouch_stub
+    SceAppMgr_stub SceCtrl_stub SceAudio_stub SceRtc_stub stdc++ m c
+  )
+  set(SHADERSET_VPK_FILES "")
+endif()
 # (room after the code for vita-elf-create: see sce_room.ld)
 target_link_options(${PROJECT_NAME} PRIVATE "-Wl,-T,${CMAKE_SOURCE_DIR}/sce_room.ld")
 set_target_properties(${PROJECT_NAME} PROPERTIES LINK_DEPENDS ${CMAKE_SOURCE_DIR}/sce_room.ld)
@@ -131,4 +168,5 @@ vita_create_vpk(${PROJECT_NAME}.vpk ${VITA_TITLEID} eboot.bin
   FILE sce_sys/livearea/contents/template.xml sce_sys/livearea/contents/template.xml
   FILE sce_sys/livearea/contents/bg.png sce_sys/livearea/contents/bg.png
   FILE sce_sys/livearea/contents/startup.png sce_sys/livearea/contents/startup.png
+  ${SHADERSET_VPK_FILES}
 )

@@ -1,4 +1,5 @@
 #include "music.h"
+#include "sfx.h"
 
 #include "adpcm.h"
 
@@ -194,21 +195,13 @@ static int play_track(const char *name) {
 		return 0;
 	}
 	const uint32_t rate = h.rate, frames = h.frames, block_frames = h.block_frames;
-	int port = sceAudioOutOpenPort(SCE_AUDIO_OUT_PORT_TYPE_BGM, OUT_FRAMES, (int)rate, SCE_AUDIO_OUT_MODE_STEREO);
-	if (port < 0) {
-		sceClibPrintf("music: sceAudioOutOpenPort failed 0x%08X\n", port);
-		sceIoClose(f);
-		return 0;
-	}
-	int vol[2] = {SCE_AUDIO_VOLUME_0DB, SCE_AUDIO_VOLUME_0DB};
-	sceAudioOutSetVolume(port, SCE_AUDIO_VOLUME_FLAG_L_CH | SCE_AUDIO_VOLUME_FLAG_R_CH, vol);
+	// (no port of its own: mixed in with the effects and spoken lines - sfx.c, the game's one port)
 	sceClibPrintf("music: playing %s (%u s)\n", name, (unsigned)(frames / rate));
 
 	const int ch_block = 4 + (int)block_frames / 2;
 	static uint8_t block[2 * (4 + MAX_BLOCK_FRAMES / 2)];
 	static int16_t pcm[MAX_BLOCK_FRAMES * 2];
-	static int16_t out[2][OUT_FRAMES * 2]; // double-buffered: the port reads while we fill
-	int which = 0;
+	static int16_t out[OUT_FRAMES * 2];
 	float gain = VOLUME, fade_step = VOLUME / (FADE_S * rate);
 	static float duck = 1.0f; // kept across tracks
 	const float duck_step = 1.0f / (DUCK_S * rate);
@@ -220,7 +213,7 @@ static int play_track(const char *name) {
 		adpcm_decode_block(block, (int)block_frames, pcm, 2);
 		adpcm_decode_block(block + ch_block, (int)block_frames, pcm + 1, 2);
 		for (uint32_t o = 0; o < block_frames && played < frames; o += OUT_FRAMES) {
-			int16_t *dst = out[which];
+			int16_t *dst = out;
 			int n = 0;
 			for (; n < OUT_FRAMES && played < frames; n++, played++) {
 				if (quit || !enabled || (special_asked && !playing_special))
@@ -237,14 +230,12 @@ static int play_track(const char *name) {
 			}
 			for (; n < OUT_FRAMES; n++)
 				dst[n * 2] = dst[n * 2 + 1] = 0;
-			sceAudioOutOutput(port, dst); // blocks until the previous buffer has played
-			which ^= 1;
+			sfx_music_write(dst, OUT_FRAMES, (int)rate); // (waits while the mixer's buffer is full: as the port did)
 			if (gain <= 0.0f)
 				played = frames; // faded out: stop this track
 		}
 	}
-	sceAudioOutOutput(port, NULL); // wait for the last buffer
-	sceAudioOutReleasePort(port);
+	sfx_music_drain(); // (the last of it played)
 	feed_stop();
 	sceIoClose(f);
 	return 1;

@@ -1,4 +1,5 @@
 #include "magic.h"
+#include "bodyart.h"
 #include "activators.h"
 #include "gamelog.h"
 
@@ -19,6 +20,7 @@
 #include "projectiles.h"
 #include "quests.h"
 #include "spellfx.h"
+#include "fxmodel.h"
 #include "perks.h"
 #include "traps.h"
 #include "sfx.h"
@@ -108,7 +110,7 @@ static int spell_count = SPELL_COUNT; // (the engine's own, then the tome spells
 static int hand_spell[2] = {-1, SPELL_FLAMES}, readied;
 static float spell_held[2];  // a fire-and-forget tome spell charging in the hand
 static float cloak_left, cloak_dps, cloak_fx; // a cloak (Flame Cloak...): burning those about you
-static int cloak_element;
+static int cloak_element, cloak_art; // (cloak_art: Skyrim's on you, not our bursts)
 static int candle_fixed;     // (Magelight: stays where it struck)
 static int rune_element[MAX_RUNES];
 static int dry[2]; // a held spell ran out of magicka: no casting till the button is let go
@@ -119,6 +121,8 @@ static float runes[MAX_RUNES][4]; // pos, age (age < 0: none)
 static float muffle_left, bound_left;
 static char bound_name[32]; // (the bound weapon in hand: its item's name)
 static float ward_now, ward_left;    // a ward held up: its strength, till it's let fall
+static int held_now[2];              // the cast buttons held this frame
+static float ward_taken, ward_sound_t; // ... what it has stopped (past its strength it breaks: Skyrim's), its sound's pause
 static float detect_range, detect_left; // Detect Life / Dead held: how far, till it's let go
 static float guide_left; // Clairvoyance held: the way shown, till it's let go
 static int detect_undead, telekinesis_now;
@@ -134,6 +138,9 @@ static int other_count;
 // Dual casting (the same spell in both hands, its school's Dual Casting perk, both cast together):
 // one cast, stronger (magnitude and / or duration) for more magicka - set while it's cast
 static float dual_mag = 1.0f, dual_dur = 1.0f, dual_cost = 1.0f;
+// (a dual cast's look: from between the hands, its art this much larger - by its effect's dual casting scale)
+#define DUAL_ART 0.35f
+static float dual_art = 1.0f;
 static int dual_impact;
 static int dual_state;      // 0 none; 1 both hands casting it; 2 cast, till both are let go
 static float dual_wait[2];  // a hand's press held back, waiting for the other's
@@ -228,6 +235,36 @@ float magic_ward(void) { // (a ward up: its strength - armour, and half off a br
 	return ward_left > 0.0f ? ward_now : 0.0f;
 }
 
+int magic_destruction_aimed(void) {
+	if (!readied)
+		return 0;
+	for (int h = 0; h < 2; h++)
+		if (hand_spell[h] >= 0 && hand_spell[h] < spell_count && spells[hand_spell[h]].skill == SK_DESTRUCTION && held_now[h])
+			return 1;
+	return 0;
+}
+
+float magic_ward_take(float damage) {
+	if (ward_left <= 0.0f || damage <= 0.0f)
+		return damage;
+	ward_taken += damage;
+	if (ward_taken <= ward_now) { // (stopped: it flares where it's struck)
+		bodyart_flash(BODYART_PLAYER, BA_WARD, "mWardHitAbsorb");
+		if (ward_sound_t <= 0.0f)
+			sfx_play("mag_ward_absorb", 0.7f, 0.0f), ward_sound_t = 0.4f;
+		return 0.0f;
+	}
+	const float through = ward_taken - ward_now; // (broken: the rest through, and it's down till you cast it again)
+	ward_left = 0.0f, ward_taken = 0.0f;
+	for (int h = 0; h < 2; h++)
+		if (hand_spell[h] >= 0 && hand_spell[h] < spell_count && spells[hand_spell[h]].kind == KIND_WARD)
+			dry[h] = 1;
+	bodyart_break(BODYART_PLAYER, BA_WARD, "mWardBreak");
+	sfx_play("mag_ward_break", 0.9f, 0.0f);
+	game_log("magic: your ward breaks (%.0f through)", through);
+	return through;
+}
+
 int magic_guiding(void) { // (Clairvoyance held: main sends its wisps along the way)
 	return guide_left > 0.0f;
 }
@@ -289,22 +326,48 @@ static int lay_rune(const float eye[3], const float dir[3], float damage, int el
 }
 
 // A bolt from the hand toward what's under the crosshair (Firebolt, Ice Spike, Lightning Bolt)
-static void fire_bolt(int element, float damage, float area, int h, const float eye[3], const float palms[2][3],
-                      const float dir[3]) {
+static int fire_bolt(int element, float damage, float area, int h, const float eye[3], const float palms[2][3],
+                     const float dir[3]) {
 	const float far_pt[3] = {eye[0] + dir[0] * 80.0f, eye[1] + dir[1] * 80.0f, eye[2] + dir[2] * 80.0f};
 	const float t = collision_ray_ground(eye, far_pt);
-	float d[3] = {eye[0] + (far_pt[0] - eye[0]) * t - palms[h][0], eye[1] + (far_pt[1] - eye[1]) * t - palms[h][1],
-	              eye[2] + (far_pt[2] - eye[2]) * t - palms[h][2]};
+	float from[3]; // (a dual cast's: from between the hands)
+	for (int k = 0; k < 3; k++)
+		from[k] = dual_art > 1.0f ? (palms[0][k] + palms[1][k]) * 0.5f : palms[h][k];
+	float d[3] = {eye[0] + (far_pt[0] - eye[0]) * t - from[0], eye[1] + (far_pt[1] - eye[1]) * t - from[1],
+	              eye[2] + (far_pt[2] - eye[2]) * t - from[2]};
 	const float l = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
 	for (int k = 0; k < 3; k++)
 		d[k] = l > 0.5f ? d[k] / l : dir[k];
 	const float speed = element == ELEMENT_FIRE ? FIRE_BOLT_SPEED_MS : element == ELEMENT_FROST ? FROST_BOLT_SPEED_MS
 	                                                                                           : SHOCK_BOLT_SPEED_MS;
-	const int shot = projectiles_fire_bolt(palms[h], d, speed, element, damage, fmaxf(area, 0.0f));
+	const int shot = projectiles_fire_bolt(from, d, speed, element, damage, fmaxf(area, 0.0f));
+	projectiles_set_art_scale(shot, dual_art);
 	if (dual_impact)
 		projectiles_set_stagger(shot);
 	sfx_play(element == ELEMENT_FIRE ? "mag_firebolt_cast" : element == ELEMENT_FROST ? "mag_frost_cast" : "mag_shock_hit",
 	         0.8f, 0.0f);
+	return shot;
+}
+
+// A bolt with its spell's own look (Skyrim's projectile model, its burst)
+static void bolt_art(int shot, const Spell *sp) {
+	const FxmSpellArt *art = fxm_spell_art(sp->key);
+	if (art)
+		projectiles_set_art(shot, art->proj, art->expl);
+}
+
+// A spell's art on your body (its hit art: a cloak's flames, Oakflesh's glow, a ward's shield) for seconds
+// (<= 0: played once - a heal's glow), as Skyrim hangs it; tag: what it's for (BA_*: one of each at once)
+static int self_art(const char *key, int tag, float seconds) {
+	const FxmSpellArt *art = fxm_spell_art(key);
+	if (dual_art > 1.0f)
+		bodyart_next_scale(dual_art);
+	return art && art->hit >= 0 ? bodyart_on(art->hit, BODYART_PLAYER, tag, seconds) : 0;
+}
+
+static void target_art(const char *key) { // (the art the next spells on others leave on them: -1 after)
+	const FxmSpellArt *art = key ? fxm_spell_art(key) : NULL;
+	creatures_set_spell_art(art ? art->hit : -1);
 }
 
 // A blast all about you (Fire Storm's: and its nearer rings - "75@19.81,50@7.62" - hit too, the
@@ -359,6 +422,7 @@ void magic_init(const char *pack_dir) {
 	for (int i = 0; i < MAX_RUNES; i++)
 		runes[i][3] = -1.0f;
 	muffle_left = bound_left = armour_left = cloak_left = hazard_left = 0.0f;
+	bodyart_clear();
 	scroll_held[0] = scroll_held[1] = spell_held[0] = spell_held[1] = 0.0f;
 	candle_fixed = 0;
 	if (!pack_dir)
@@ -436,6 +500,10 @@ int magic_count(void) {
 	return spell_count;
 }
 
+const char *magic_key(int spell) {
+	return spell >= 0 && spell < spell_count ? spells[spell].key : "";
+}
+
 const char *magic_name(int spell) {
 	if (spell >= MAGIC_SCROLL_BASE)
 		return items_name(spell - MAGIC_SCROLL_BASE);
@@ -461,6 +529,8 @@ void magic_set_hand(int hand, int spell) {
 	if (hand == HAND_LEFT || hand == HAND_RIGHT) {
 		const int scroll = spell >= MAGIC_SCROLL_BASE && items_scroll(spell - MAGIC_SCROLL_BASE) != NULL;
 		hand_spell[hand] = (spell >= 0 && spell < spell_count) || scroll ? spell : -1;
+		if (spell >= 0 && spell < spell_count) // (its effects read in now, not stuttering the first cast)
+			fxm_warm_spell(spells[spell].key);
 		spell_held[hand] = 0.0f;
 		scroll_held[hand] = 0.0f;
 	}
@@ -504,12 +574,35 @@ static int circle_inside(const float pos[3], void *ctx) { // (a cloak's reach)
 
 // A spell let go (charged), at that strength: its effect; 0 if it couldn't be (a rune with no
 // ground). about: all about you (a scroll's self-cast Harmony, Mass Paralysis), not where aimed
+// A summons on its way: its portal open, the creature not yet out (Skyrim's PlaceActor)
+static struct {
+	int portal, spirit, potent;
+	float secs, wait;
+	float at[3];
+	char kind[32];
+} summon_pending;
+
+static void summon_tick(float dt) {
+	if (!summon_pending.portal)
+		return;
+	summon_pending.wait -= dt;
+	if (!fxm_key(summon_pending.portal, "PlaceActor") && fxm_alive(summon_pending.portal) && summon_pending.wait > 0.0f)
+		return;
+	summon_pending.portal = 0;
+	if (!(summon_pending.spirit ? creatures_summon_spirit : creatures_summon_ally)(summon_pending.kind, summon_pending.at, summon_pending.secs)) {
+		ui_notice("Nothing answers your summons here", 3.0f);
+		return;
+	}
+	if (summon_pending.potent)
+		creatures_strengthen_summons(ELEMENTAL_POTENCY_MULT, 0.0f); // (Elemental Potency)
+}
+
 static int cast_spell(const Spell *sp, float mag, float secs, int about, int h, Vitals *v, const float eye[3],
                       const float palms[2][3], const float dir[3], MagicFx *fx) {
 	switch (sp->kind) {
-	case KIND_BOLT_FIRE: fire_bolt(ELEMENT_FIRE, mag, sp->area, h, eye, palms, dir); break;
-	case KIND_BOLT_FROST: fire_bolt(ELEMENT_FROST, mag, sp->area, h, eye, palms, dir); break;
-	case KIND_BOLT_SHOCK: fire_bolt(ELEMENT_SHOCK, mag, sp->area, h, eye, palms, dir); break;
+	case KIND_BOLT_FIRE: bolt_art(fire_bolt(ELEMENT_FIRE, mag, sp->area, h, eye, palms, dir), sp); break;
+	case KIND_BOLT_FROST: bolt_art(fire_bolt(ELEMENT_FROST, mag, sp->area, h, eye, palms, dir), sp); break;
+	case KIND_BOLT_SHOCK: bolt_art(fire_bolt(ELEMENT_SHOCK, mag, sp->area, h, eye, palms, dir), sp); break;
 	case KIND_STORM_FIRE: storm(ELEMENT_FIRE, mag, sp->area, secs, sp->extra, eye); break;
 	case KIND_STORM_FROST: storm(ELEMENT_FROST, mag, sp->area, secs, sp->extra, eye); break;
 	case KIND_STORM_SHOCK: storm(ELEMENT_SHOCK, mag, sp->area, secs, sp->extra, eye); break;
@@ -526,6 +619,7 @@ static int cast_spell(const Spell *sp, float mag, float secs, int about, int h, 
 			v->stamina = fminf(v->max_stamina, v->stamina + mag);
 		v->shown_for = 0.0f;
 		fx->hand[h].healing = 1, fx->heal_burst = 1;
+		self_art(sp->key, BA_HEAL, 0.0f);
 		break;
 	case KIND_ARMOUR: // (Oakflesh .. Ebonyflesh; Mage Armor: twice, two and a half, three times as strong with no armour on)
 		armour_left = secs, armour_bonus = mag;
@@ -535,6 +629,7 @@ static int cast_spell(const Spell *sp, float mag, float secs, int about, int h, 
 				break;
 			}
 		ui_notice("Your skin hardens", 2.5f);
+		self_art(sp->key, BA_ARMOUR, secs);
 		break;
 	case KIND_INVISIBILITY:
 	case KIND_WATERBREATHING: { // (the player's active effects, as a potion's)
@@ -543,6 +638,8 @@ static int cast_spell(const Spell *sp, float mag, float secs, int about, int h, 
 		snprintf(gills.name, sizeof(gills.name), "%s", T_ENCH_00092A76_FULL0);
 		effects_apply_effect(sp->kind == KIND_INVISIBILITY ? &invisible : &gills, 1.0f, secs, v);
 		ui_notice(sp->kind == KIND_INVISIBILITY ? "You are invisible" : "You can breathe under water", 2.5f);
+		if (sp->kind == KIND_INVISIBILITY)
+			self_art(sp->key, BA_INVISIBLE, secs);
 		break;
 	}
 	case KIND_LIGHT: { // Magelight: a light flies where you aim and stays where it strikes
@@ -559,6 +656,7 @@ static int cast_spell(const Spell *sp, float mag, float secs, int about, int h, 
 	case KIND_CLOAK_SHOCK:
 		cloak_left = secs, cloak_dps = mag;
 		cloak_element = sp->kind == KIND_CLOAK_FIRE ? ELEMENT_FIRE : sp->kind == KIND_CLOAK_FROST ? ELEMENT_FROST : ELEMENT_SHOCK;
+		cloak_art = self_art(sp->key, BA_CLOAK, secs);
 		break;
 	case KIND_SUMMON: { // (Conjuration: at the spot you aim at, a few steps off - Summoner: further)
 		const PerkContext sctx = context_of(sp);
@@ -568,14 +666,34 @@ static int cast_spell(const Spell *sp, float mag, float secs, int about, int h, 
 		const float t = fminf(collision_ray_ground(eye, to), 1.0f) * 0.9f;
 		const float at[3] = {eye[0] + dir[0] * reach * t, eye[1] - 1.5f, eye[2] + dir[2] * reach * t};
 		const int spirit = strstr(sp->name, "Familiar") && !strstr(sp->name, "Flaming"); // (Skyrim's familiar: a spectral wolf)
-		if (!(spirit ? creatures_summon_spirit : creatures_summon_ally)(sp->extra, at, secs > 0.0f ? secs : 60.0f)) {
-			ui_notice("Nothing answers your summons here", 3.0f);
-			return 0;
+		const int potent = perks_has_form(PERK_ELEMENTAL_POTENCY) && strstr(sp->extra, "atronach") != NULL;
+		// Skyrim's: its portal opens where it's to stand, turned to you, and it steps out at the
+		// portal's own mark (PlaceActor) - summon_tick
+		const FxmSpellArt *art = fxm_spell_art(sp->key);
+		int portal = art && art->hit >= 0 ? art->hit : fxm_named("summon_portal");
+		float an[12], ground[3] = {at[0], at[1], at[2]};
+		{ // (on the ground below the spot)
+			const float up[3] = {at[0], at[1] + 1.0f, at[2]}, down[3] = {at[0], at[1] - 3.0f, at[2]};
+			const float g = collision_ray_ground(up, down);
+			if (g < 1.0f)
+				ground[1] = up[1] + (down[1] - up[1]) * g;
 		}
-		if (perks_has_form(PERK_ELEMENTAL_POTENCY) && strstr(sp->extra, "atronach"))
-			creatures_strengthen_summons(ELEMENTAL_POTENCY_MULT, 0.0f); // (Elemental Potency)
-		spellfx_burst(at, ELEMENT_FORCE, 1.0f);
-		sfx_play("mag_ready_alteration", 0.9f, 0.0f);
+		fxm_anchor_yaw(an, ground, atan2f(eye[0] - at[0], -(eye[2] - at[2])) * 180.0f / (float)M_PI, 1.0f);
+		const int h = portal >= 0 ? fxm_play(portal, NULL, an, 1.0f, 0) : 0;
+		if (!h) { // (no portal to play: it comes at once, as before)
+			if (!(spirit ? creatures_summon_spirit : creatures_summon_ally)(sp->extra, at, secs > 0.0f ? secs : 60.0f)) {
+				ui_notice("Nothing answers your summons here", 3.0f);
+				return 0;
+			}
+			if (potent)
+				creatures_strengthen_summons(ELEMENTAL_POTENCY_MULT, 0.0f); // (Elemental Potency)
+			spellfx_burst(at, ELEMENT_FORCE, 1.0f);
+		} else {
+			summon_pending.portal = h, summon_pending.spirit = spirit, summon_pending.potent = potent;
+			summon_pending.secs = secs > 0.0f ? secs : 60.0f, summon_pending.wait = 1.0f;
+			memcpy(summon_pending.at, ground, sizeof(ground));
+			snprintf(summon_pending.kind, sizeof(summon_pending.kind), "%s", sp->extra);
+		}
 		break;
 	}
 	case KIND_REANIMATE: {
@@ -604,7 +722,9 @@ static int cast_spell(const Spell *sp, float mag, float secs, int about, int h, 
 		break;
 	}
 	case KIND_HEAL_OTHER: { // (Heal Other, Healing Hands: those with you)
+		target_art(sp->key);
 		const int nh = creatures_heal_allies(mag * (secs > 1.0f ? secs : 1.0f) * 3.0f);
+		target_art(NULL);
 		ui_notice(nh ? "Those with you are healed" : "There is no one with you in need of healing", 3.0f);
 		sfx_play("mag_heal_lp", 0.7f, 0.0f);
 		if (!nh)
@@ -648,12 +768,14 @@ static int cast_spell(const Spell *sp, float mag, float secs, int about, int h, 
 		                     eye[2] + dir[2] * ILLUSION_REACH_M};
 		const float reach = ILLUSION_REACH_M * fminf(collision_ray_ground(eye, to), 1.0f);
 		const float level = sp->kind == KIND_PARALYZE ? 0.0f : mag;
+		target_art(sp->key);
 		if (about) {
 			const float feet[3] = {eye[0], eye[1] - 1.6f, eye[2]};
 			creatures_spell_about(feet, fmaxf(sp->area, 2.0f), effect, level, secs);
 			spellfx_burst(feet, ELEMENT_FORCE, fminf(fmaxf(sp->area, 2.0f) * 0.5f, 6.0f));
 		} else if (creatures_spell_ray(eye, dir, reach, effect, level, secs, sp->area, hit))
 			spellfx_burst(hit, ELEMENT_FORCE, 0.6f);
+		target_art(NULL);
 		sfx_play("mag_ready_alteration", 0.7f, 0.0f);
 		break;
 	}
@@ -808,6 +930,7 @@ static int look_of(int kind) {
 void magic_update(float dt, const int pressed_in[2], const int held_in[2], Vitals *v, const float eye[3],
                   const float palms[2][3], const float dir[3], float yaw_deg, MagicFx *fx) {
 	memset(fx, 0, sizeof(*fx));
+	summon_tick(dt);
 	for (int h = 0; h < 2; h++)
 		if (pressed_in[h] && hand_spell[h] >= 0)
 			readied = 1;
@@ -815,6 +938,7 @@ void magic_update(float dt, const int pressed_in[2], const int held_in[2], Vital
 	// both buttons together - one cast from the right hand, overcharged; a lone press waits a
 	// moment for the other's before it casts as one hand's
 	int pressed[2] = {pressed_in[0], pressed_in[1]}, held[2] = {held_in[0], held_in[1]};
+	held_now[0] = held_in[0], held_now[1] = held_in[1];
 	const int same = readied && hand_spell[1] >= 0 && hand_spell[0] == hand_spell[1] && hand_scroll(1) < 0 &&
 	                 can_dual(hand_spell[1]);
 	int dual_now = 0;
@@ -859,11 +983,14 @@ void magic_update(float dt, const int pressed_in[2], const int held_in[2], Vital
 	for (int h = 0; h < 2; h++) {
 		MagicHand *m = &fx->hand[h];
 		m->spell = readied ? hand_spell[h] : -1;
+		m->art = m->spell >= 0 && m->spell < spell_count && hand_scroll(h) < 0 ? spells[m->spell].key : "";
 		int casting = 0;
+		const float magicka_before = v->magicka;
 		if (dual_now && h == HAND_RIGHT) { // (the dual cast's power: Skyrim's 2.2 times, by the effect's scale)
 			const Spell *ds = &spells[hand_spell[h]];
 			const float up = 1.0f + (DUAL_EFFECT - 1.0f) * ds->dual_scale;
 			dual_mag = ds->dual_what & 1 ? up : 1.0f, dual_dur = ds->dual_what & 2 ? up : 1.0f, dual_cost = DUAL_COST;
+			dual_art = 1.0f + DUAL_ART * ds->dual_scale;
 			dual_impact = ds->skill == SK_DESTRUCTION && perks_has_form(PERK_IMPACT);
 		}
 		const int scroll = hand_scroll(h);
@@ -935,7 +1062,10 @@ void magic_update(float dt, const int pressed_in[2], const int held_in[2], Vital
 						casting = 1;
 						m->pose = sp->kind == KIND_WARD || sp->kind == KIND_TELEKINESIS ? MAGIC_AIM : MAGIC_SELF;
 						if (sp->kind == KIND_WARD) {
+							if (ward_left <= 0.0f)
+								sfx_play("mag_ward_cast", 0.7f, 0.0f), ward_taken = 0.0f; // (raised: whole again)
 							ward_now = magnitude(spell), ward_left = 0.25f;
+							self_art(sp->key, BA_WARD, 0.3f); // (held: renewed while it's up)
 						} else if (sp->kind == KIND_DETECT) {
 							detect_range = sp->area > 1.0f ? sp->area : 60.0f, detect_left = 0.4f;
 							detect_undead = !strcmp(sp->extra, "undead");
@@ -988,6 +1118,7 @@ void magic_update(float dt, const int pressed_in[2], const int held_in[2], Vital
 			} else {
 				casting = m->healing = 1;
 				m->pose = MAGIC_SELF;
+				self_art(spells[SPELL_HEALING].key, BA_HEAL, 0.3f); // (its glow on you while it's held)
 				if (v->health < v->max_health) { // (it trains only when it heals)
 					v->health = fminf(v->max_health, v->health + magnitude(SPELL_HEALING) * dt);
 					if (perks_has_form(PERK_RESPITE)) // (Respite: stamina too)
@@ -1067,6 +1198,7 @@ void magic_update(float dt, const int pressed_in[2], const int held_in[2], Vital
 			if (pay(v, magic_cost(SPELL_MUFFLE), SK_ILLUSION)) {
 				muffle_left = duration(SPELL_MUFFLE);
 				fx->muffle_cast = 1;
+				self_art(spells[SPELL_MUFFLE].key, BA_MUFFLE, muffle_left);
 				ui_notice("Muffle: your steps are silent", 2.5f);
 			}
 		} else if (m->spell == SPELL_BOUNDSWORD && pressed[h]) {
@@ -1077,7 +1209,10 @@ void magic_update(float dt, const int pressed_in[2], const int held_in[2], Vital
 		}
 		cast_s[h] = casting ? cast_s[h] + dt : 0.0f;
 		m->cast_s = cast_s[h];
-		dual_mag = dual_dur = dual_cost = 1.0f, dual_impact = 0;
+		// (for its look: a stream or a ward held, or a cast gone - paid for, a press's or a charge's)
+		m->held = casting && (m->flames || m->healing || m->sparks || m->frost || (!held[h] ? 0 : spell_held[h] <= 0.0f && scroll_held[h] <= 0.0f));
+		m->fired = !casting && v->magicka < magicka_before - 0.5f;
+		dual_mag = dual_dur = dual_cost = dual_art = 1.0f, dual_impact = 0;
 	}
 	if (dual_now) { // (both hands cast it: the left's look the right's)
 		fx->hand[HAND_LEFT] = fx->hand[HAND_RIGHT];
@@ -1121,6 +1256,7 @@ void magic_update(float dt, const int pressed_in[2], const int held_in[2], Vital
 		ui_notice("Your skin softens", 2.0f);
 	if (muffle_left > 0.0f && (muffle_left -= dt) <= 0.0f)
 		ui_notice("Muffle has worn off", 2.0f);
+	ward_sound_t -= dt;
 	if (ward_left > 0.0f)
 		ward_left -= dt;
 	if (detect_left > 0.0f)
@@ -1148,7 +1284,8 @@ void magic_update(float dt, const int pressed_in[2], const int held_in[2], Vital
 		const float ring[4] = {eye[0], eye[1] - 1.6f, eye[2], CLOAK_RADIUS_M};
 		if (creatures_hurt_where(circle_inside, (void *)ring, cloak_dps * dt))
 			skills_use(SK_DESTRUCTION, cloak_dps * dt);
-		if ((cloak_fx -= dt) <= 0.0f) { // (its look: bursts of it about you)
+		if (!(cloak_art && bodyart_playing(BODYART_PLAYER, BA_CLOAK)) && (cloak_fx -= dt) <= 0.0f) { // (its look:
+		                                                                       // Skyrim's, else bursts of it about you)
 			const float a = (float)rand() / (float)RAND_MAX * 6.2831853f;
 			const float at[3] = {eye[0] + cosf(a) * 0.7f, eye[1] - 1.0f + (float)rand() / (float)RAND_MAX, eye[2] + sinf(a) * 0.7f};
 			spellfx_burst(at, cloak_element, 0.3f);
@@ -1167,6 +1304,10 @@ void magic_update(float dt, const int pressed_in[2], const int held_in[2], Vital
 		candle_placed = 1;
 		fx->candle = 1;
 		memcpy(fx->candle_pos, candle_at, sizeof(candle_at));
+		// (carried, Candlelight's own art floats before you - our orb not drawn; its light stays ours)
+		fx->candle_art = !candle_fixed && self_art(spells[SPELL_CANDLELIGHT].key, BA_LIGHT, candle_left);
+	} else if (bodyart_playing(BODYART_PLAYER, BA_LIGHT)) {
+		bodyart_off(BODYART_PLAYER, BA_LIGHT);
 	}
 }
 

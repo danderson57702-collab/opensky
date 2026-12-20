@@ -332,13 +332,16 @@ int navmesh_nearest_level(float x, float y, float z, float max_m, float max_dy, 
 	return 1;
 }
 
-int navmesh_track(NavRef *ref, float x, float z, float *height) {
+#define TRACK_MAX_DY 2.0f // (a frame's walk changes the floor's height far less: more is another floor)
+int navmesh_track(NavRef *ref, float x, float y, float z, float *height) {
 	NavCell *c = ref->tri >= 0 ? loaded_cell(ref->cx, ref->cy) : NULL;
 	if (!c || ref->tri >= c->tri_count)
 		return 0;
 	const NavTri *t = &c->tris[ref->tri];
 	if (tri_height(c, t, x, z, height))
-		return 1;
+		return fabsf(*height - y) < TRACK_MAX_DY || navmesh_locate_level(x, y, z, TRACK_MAX_DY, ref, height); // (a
+	// triangle left over from another floor - a follower brought to you at a door: Lydia outside Bryling's House put on
+	// the walkway 14 m above, every frame, Dec 19 - not it: the floor at their own height)
 	// Neighbours, then theirs
 	for (int k = 0; k < 3; k++) {
 		NavCell *n1;
@@ -358,8 +361,8 @@ int navmesh_track(NavRef *ref, float x, float z, float *height) {
 			}
 		}
 	}
-	float h0 = *height;
-	return navmesh_locate(x, h0, z, ref, height);
+	return navmesh_locate_level(x, y, z, TRACK_MAX_DY, ref, height); // (the floor nearest their height - it looked from an
+	                                                                // unset one, and found any floor at all)
 }
 
 // --- Path finding (A* over triangles, then the funnel algorithm) -------------------------

@@ -17,6 +17,7 @@ int actors_player_load(const char *stem, const unsigned char tone[3]);
 // Which way the player's body faces (degrees, as the view's yaw)
 float actors_player_heading_deg(void);
 void actors_player_face_view(int on); // (a scene turning your view to what's happening: the body turns to it too)
+void actors_only_player(int on); // (the pause menu's still: no one drawn but you)
 void actors_player_face_camera(int on, float turn_deg); // (the race menu: the body turned to the camera, then turned by turn_deg)
 // Sitting down (Skyrim's clips by name: getting on from beside the seat, sitting, getting up)
 // on a seat at pos facing heading (radians, as engine headings); 0 if it can't
@@ -90,10 +91,15 @@ void actors_player_magic(int left_pose, int right_pose);
 // Where spells leave the player's left and right hands (world) as last drawn: 1, or 0 if
 // the hands weren't drawn last frame
 int actors_player_palms(float out[2][3]);
+// Where a spell's art on the player's body hangs (Skyrim's MagicEffectsNode, on the spine as posed), their
+// heading (radians), and whether that's the first-person arms' (the art drawn with them); 0 if not drawn lately
+int actors_player_body_at(float out[3], float *heading, int *first_person);
 // The first-person arms (shown in first person while holding the torch or a spell): placed at the
 // eye, turned and tilted with the view; actors_draw_first draws them (on top: clear depth first).
 void actors_first_update(const float eye[3], float yaw_deg, float pitch_deg, float speed, float dt, int shown);
 void actors_draw_first(void);
+void actors_test_cpu_skin(int on); // (a test's: characters posed on the CPU, not the GPU)
+void actors_first_log(void); // (a test's: logs what the first-person arms are drawn from, once)
 // The player's torch: 0 not held; 1 held but the body isn't drawn (first person); 2 held,
 // out = its flame (world)
 int actors_player_torch(float out[3]);
@@ -128,7 +134,10 @@ void actors_player_look_colors(const float skin[3], const float hair[3]);
 int actors_player_look_face(unsigned tex); // (the face's texture: the batches given it)
 int actors_player_look_roles(void);        // (its batches with a part in the look: 0 - none, an old pack)
 // Gear (its index) glowing in this colour (0xRRGGBB; 0 none): an enchanted weapon, drawn
-void actors_player_glow(int item, unsigned rgb);
+void actors_player_glow(int item, unsigned rgb, int element); // (element: its enchantment's, ELEMENT_*; -1 none)
+// The enchanted blades drawn in the left / right hand: hilt and tip (world), each one's glow (0: none there) and
+// element; first person or not. 0: none drawn (or not posed this frame)
+int actors_player_blades(float out[2][2][3], unsigned glow[2], int element[2], int *first_person);
 // Weapons drawn (in hand) or sheathed, and the right hand's weapon kind (Skyrim's animation
 // type, -1: none): the arms take Skyrim's ready pose for it
 void actors_player_weapon_drawn(int drawn);
@@ -153,11 +162,16 @@ int actors_beast_kind(const char *name, const char *set);
 // Draws creature i this much bigger than its skeleton (its race's height)
 void actors_beast_scale(int i, float scale);
 void actors_beast_fall(int beast, float pitch, float roll); // (a flyer: banking, diving)
+// A dead person's body given to its ragdoll (actors.c): push its start (world m/s), ground the floor under it -
+// its height, and how much it rises a metre along world x and z; push NULL: off, its clip again
+void actors_beast_ragdoll(int beast, const float push[3], const float ground[3]);
+int actors_beast_ragdoll_on(int beast);
 // A dragon: seen from far off without the distance dissolve; fade: that much of it gone (burning)
 void actors_beast_look(int beast, int far, float fade);
 int actors_beast_spawn(int kind);
 void actors_beast_ghost(int i, int on); // (a spirit: half see-through, blue-white - a conjured familiar)
 void actors_beast_remove(int beast);
+int actors_beast_palms(int beast, float out[2][3]); // (one on the characters' skeleton - a mage: its palms, left, right; 0 not posed)
 // A kind's clip: its length (s) and travel speed (m/s; 0: none)
 float actors_beast_clip(int kind, const char *clip, float *speed);
 // Where a creature is and how it stands: clip at t, blended toward another by w (0..1)
@@ -181,6 +195,8 @@ int actors_scripted(int i);
 int actors_script_has_clip(int i); // (a script has them in a clip of their own: sitting, kneeling...) // (directed by a script now: the opening, a quest's scene)
 void actors_script_follow(int i, int on);
 void actors_script_release(int i); // (out of a script, out of sight: back where their day has them)
+void actors_script_nudge(int i, float dx, float dz); // (pushed aside this far: out of a foe's body)
+void actors_script_stop(int i); // (standing where they are: no walk, not following)
 void actors_script_face(int i, float heading);
 void actors_script_look_at(int i, const float *at); // (the head turned toward a point; NULL: ahead)
 
@@ -193,5 +209,11 @@ void actors_set_city(int city);
 void actors_set_detail(float sim_m, int far_think_every, int poses_per_frame);
 // How far off people (and creatures) are drawn: the near detail's dissolve end + a little
 void actors_set_draw_radius(float m);
+
+void actors_tilt(int i, float pitch, float roll); // (radians: sat in a tilted cart; 0, 0 upright)
+
+void actors_player_unseat(void); // (out of a seat or bed at once: moved elsewhere while in it)
+
+void actors_lift_onto_floors(float player_x, float player_z); // (main thread: people near you onto raised floors)
 
 #endif

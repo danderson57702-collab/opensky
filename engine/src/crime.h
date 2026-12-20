@@ -11,7 +11,7 @@
 // attack on sight. Saved with the game.
 
 #define CRIME_HOLDS 16
-enum { CRIME_THEFT, CRIME_PICKPOCKET, CRIME_TRESPASS, CRIME_ASSAULT, CRIME_MURDER };
+enum { CRIME_THEFT, CRIME_PICKPOCKET, CRIME_TRESPASS, CRIME_ASSAULT, CRIME_MURDER, CRIME_HORSE };
 
 void crime_init(const char *pack_dir);
 void crime_clear(void); // (a new game)

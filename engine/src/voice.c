@@ -163,7 +163,8 @@ int voice_play(const char *path) {
 		return 0;
 	sceKernelLockLwMutex(&lock, 1, NULL);
 	snprintf(requested, sizeof(requested), "%s", path);
-	request_pending = 1;
+	mix_gain = 1.0f, mix_pan = 0.0f; // (each line at full voice unless its speaker's place says otherwise after - a scene's
+	request_pending = 1;              //  faded line left the next follower's silent)
 	playing = 1;
 	sceKernelUnlockLwMutex(&lock, 1);
 	sceKernelSignalSema(request_sema, 1);

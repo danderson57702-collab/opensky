@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "objects.h"
+#include "fxmodel.h"
 
 #define PARTICLES 400
 #define FLAME_SPEED_MS 9.0f      // fireballs flowing out of the hand
@@ -38,7 +39,7 @@ static struct {
 	int rgb[3];
 } shocks[MAX_SHOCKS];
 static int part_count;
-static float flame_acc[2], burn_acc, spark_acc;
+static float flame_acc[8], burn_acc, spark_acc; // (flames: yours, your hands; foes' streams 2 on - spellfx_stream)
 static ObjectsSprite world[MAX_SPRITES], hands[96];
 static int nworld, nhands;
 static void soul_streams(const float from[3], float spread, const float to[3], float t);
@@ -126,7 +127,7 @@ static Particle *puff(const float pos[3], const float vel[3], float life, float 
 
 // Frostbite: cold mist streaming from a palm to where it stops
 static void emit_frost(int h, const float from[3], const float to[3], float dt) {
-	static float acc[2];
+	static float acc[8];
 	float d[3] = {to[0] - from[0], to[1] - from[1], to[2] - from[2]};
 	const float dist = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
 	if (dist < 0.05f)
@@ -260,9 +261,11 @@ static ObjectsSprite *streak(int kind, const float a[3], const float b[3], float
 // Sparks: Skyrim's lightning strips along a jagged path from the palm to where it strikes
 // (the path jumps every few hundredths of a second), forks off it, the crackle where it hits
 #define BOLT_POINTS 6
+#define BOLT_SLOTS 8 // (yours: 0, 1 - your hands; a foe's Sparks: 2 on)
 static void lightning(int h, const float from[3], const float to[3], int hit, int wide) {
-	static float path[2][BOLT_POINTS][3], fork[2][2][2][3], age[2] = {1.0f, 1.0f};
-	static unsigned char frame[2][BOLT_POINTS];
+	static float path[BOLT_SLOTS][BOLT_POINTS][3], fork[BOLT_SLOTS][2][2][3],
+	    age[BOLT_SLOTS] = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+	static unsigned char frame[BOLT_SLOTS][BOLT_POINTS];
 	float d[3] = {to[0] - from[0], to[1] - from[1], to[2] - from[2]};
 	const float len = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
 	if (len < 0.05f)
@@ -309,9 +312,151 @@ static void lightning(int h, const float from[3], const float to[3], int hit, in
 
 static void guide_update(float dt);
 
+static struct {
+	float from[3], to[3];
+	int element, hit;
+} bolt_ask[BOLT_SLOTS - 2]; // (foes' streams this frame: drawn as yours)
+static int bolt_asks;
+
+void spellfx_stream(int element, const float from[3], const float to[3], int hit) {
+	if (bolt_asks >= BOLT_SLOTS - 2)
+		return;
+	memcpy(bolt_ask[bolt_asks].from, from, sizeof(float) * 3), memcpy(bolt_ask[bolt_asks].to, to, sizeof(float) * 3);
+	bolt_ask[bolt_asks].element = element;
+	bolt_ask[bolt_asks++].hit = hit;
+}
+
+// A hand's spell as Skyrim shows it (its MGEF's casting art: magic\\*handeffects.nif and the like),
+// played by its sequences as the hand goes: mIntro then mIdle readied, mCharge then mReady held
+// to charge, mCastCon (a ward's mCastStart, mCast, mCastEnd) held by the second, mCast let go.
+// 0: it has none (ours instead)
+static struct {
+	int fx;          // the playing effect (fxmodel handle), 0 none
+	const char *art; // whose
+	int effect, third;
+	float cast_left; // (a cast's own play, before idling again)
+} hart[2];
+
+static int hand_art(int h, const MagicHand *m, const float palm[3], int third_person, float dt) {
+	const FxmSpellArt *a = m->spell >= 0 && m->art && m->art[0] ? fxm_spell_art(m->art) : NULL;
+	const int effect = a ? a->cast : -1;
+	if (effect < 0 || hart[h].art != m->art || hart[h].third != third_person) {
+		if (hart[h].fx)
+			fxm_kill(hart[h].fx);
+		hart[h].fx = 0, hart[h].art = NULL, hart[h].cast_left = 0.0f;
+		if (effect < 0)
+			return 0;
+	}
+	// (its place: the palm, its forward the way you look - Skyrim's +Y, out of the hand)
+	const float f[3] = {sinf(view_yaw) * cosf(view_pitch), sinf(view_pitch), -cosf(view_yaw) * cosf(view_pitch)};
+	float an[12];
+	fxm_anchor_dir(an, palm, f, 1.0f);
+	if (!hart[h].fx || !fxm_alive(hart[h].fx)) {
+		hart[h].fx = fxm_play(effect, fxm_has_seq(effect, "mIntro") ? "mIntro" : "mIdle", an, 1.0f, !third_person);
+		hart[h].art = m->art, hart[h].effect = effect, hart[h].third = third_person;
+		if (!hart[h].fx)
+			return 0;
+	}
+	const int fx = hart[h].fx;
+	fxm_move(fx, an);
+	const char *want = NULL; // (the sequence it should be in: NULL, as it is)
+	float dur = 0.0f;
+	const float t = fxm_time(fx, &dur);
+	hart[h].cast_left -= dt;
+	if (m->fired && fxm_has_seq(effect, "mCast")) { // (from its start, cast after cast; played through once)
+		fxm_restart(fx, "mCast");
+		fxm_time(fx, &hart[h].cast_left);
+		return 1;
+	} else if (m->held) {
+		if (fxm_has_seq(effect, "mCastCon"))
+			want = "mCastCon";
+		else if (fxm_has_seq(effect, "mCastStart")) // (a ward: raised, then held)
+			want = fxm_playing(fx, "mCastStart") && t < dur ? NULL : fxm_playing(fx, "mCast") ? NULL : "mCastStart";
+		else
+			want = "mCast";
+		if (fxm_playing(fx, "mCastStart") && t >= dur)
+			want = "mCast";
+	} else if (m->cast_s > 0.0f) { // (held to charge)
+		want = m->charged && fxm_has_seq(effect, "mReady") ? "mReady" : "mCharge";
+	} else if (fxm_playing(fx, "mCast") && hart[h].cast_left > 0.0f && !fxm_has_seq(effect, "mCastStart")) {
+		want = NULL; // (a cast plays out)
+	} else if (fxm_playing(fx, "mIntro") && t < dur) {
+		want = NULL;
+	} else if (fxm_playing(fx, "mCast") && fxm_has_seq(effect, "mCastEnd")) {
+		want = "mCastEnd"; // (a ward let down)
+	} else if (fxm_playing(fx, "mCastEnd") && t < dur) {
+		want = NULL;
+	} else {
+		want = "mIdle";
+	}
+	if (want && fxm_has_seq(effect, want) && !fxm_playing(fx, want))
+		fxm_set_seq(fx, want);
+	return 1;
+}
+
+// Enchanted blades drawn (actors_player_blades): this frame's
+static struct {
+	float at[2][2][3];
+	unsigned glow[2];
+	int element[2], first_person, on;
+} blades;
+
+void spellfx_blades(const float at[2][2][3], const unsigned glow[2], const int element[2], int first_person) {
+	blades.on = at != NULL;
+	if (!at)
+		return;
+	memcpy(blades.at, at, sizeof(blades.at));
+	for (int h = 0; h < 2; h++)
+		blades.glow[h] = glow[h], blades.element[h] = element[h];
+	blades.first_person = first_person;
+}
+
+// An enchanted blade's shader particles along it, as Skyrim's enchant shaders give them (their particle textures:
+// fire's flame atlas, frost's ice wisps, shock's sparks; the others have none - only the blade's glow, actors.c)
+static void blade_fx(ObjectsSprite *list, int *n, int cap, const float from[3], const float to[3], unsigned rgb,
+                     int element, int h, float t) {
+	const float r = (float)(rgb >> 16 & 255), g = (float)(rgb >> 8 & 255), b = (float)(rgb & 255);
+	for (int k = 0; k < 8; k++) {
+		const float u = 0.25f + 0.75f * (k + 0.5f) / 8.0f, w = sinf(t * 6.0f + k * 1.7f + h * 3.1f);
+		float p[3];
+		for (int c = 0; c < 3; c++)
+			p[c] = from[c] + (to[c] - from[c]) * u;
+		ObjectsSprite *s;
+		if (element == ELEMENT_FIRE) { // (licks of flame, rising off it)
+			p[1] += 0.015f + 0.01f * w;
+			s = sprite(list, n, cap, SPRITE_FLAME, p, (0.055f + 0.015f * w) * (1.1f - 0.3f * u));
+			if (s)
+				s->frame = (uint8_t)((int)(t * FLAME_FPS) + k * 7 + h * 3), s->angle = t * 1.3f + k, tint(s, 135, 110, 85, 130);
+		} else if (element == ELEMENT_FROST) { // (cold wisps clinging to it, drifting)
+			p[0] += 0.012f * w, p[1] += 0.01f * sinf(t * 2.3f + k), p[2] += 0.012f * cosf(t * 5.1f + k);
+			tint(sprite(list, n, cap, SPRITE_WHITE, p, 0.045f + 0.015f * w), r * 0.4f, g * 0.4f, b * 0.4f, 255);
+		} else if (element == ELEMENT_SHOCK) { // (crackling: sparks flicking over it, now and then a small arc)
+			if (frand() < 0.4f) {
+				s = sprite(list, n, cap, SPRITE_SPARKS, p, 0.035f + 0.03f * frand());
+				if (s)
+					s->frame = (uint8_t)(frand() * 16.0f), s->angle = frand() * 6.283f, tint(s, r * 0.8f, g * 0.8f, b * 0.8f, 255);
+			}
+			if (frand() < 0.08f) {
+				s = sprite(list, n, cap, SPRITE_ARCS, p, 0.035f + 0.02f * frand());
+				if (s)
+					s->frame = (uint8_t)(frand() * 4.0f), s->angle = frand() * 6.283f, tint(s, r * 0.6f, g * 0.6f, b * 0.6f, 220);
+			}
+		} else
+			return;
+	}
+}
+
 void spellfx_update(float dt, float t, const MagicFx *fx, const float palms[2][3], int third_person,
                     const float feet[3]) {
 	nworld = nhands = 0;
+	if (blades.on)
+		for (int h = 0; h < 2; h++)
+			if (blades.glow[h] && blades.element[h] >= 0) {
+				if (blades.first_person)
+					blade_fx(hands, &nhands, (int)(sizeof(hands) / sizeof(hands[0])), blades.at[h][0], blades.at[h][1], blades.glow[h], blades.element[h], h, t);
+				else
+					blade_fx(world, &nworld, MAX_SPRITES, blades.at[h][0], blades.at[h][1], blades.glow[h], blades.element[h], h, t);
+			}
 	if (wall_ask.on) { // (a word wall's word: Skyrim's blue glow, pulsing)
 		static float ph;
 		ph += dt;
@@ -512,6 +657,14 @@ void spellfx_update(float dt, float t, const MagicFx *fx, const float palms[2][3
 	for (int h = 0; h < 2; h++)
 		if (hand[h].sparks)
 			lightning(h, palms[h], fx->spark_to, fx->spark_hit, third_person);
+	for (int b = 0; b < bolt_asks; b++) // (a foe's stream - Sparks, Flames, Frostbite: at you, as yours)
+		if (bolt_ask[b].element == ELEMENT_SHOCK)
+			lightning(2 + b, bolt_ask[b].from, bolt_ask[b].to, bolt_ask[b].hit, 1);
+		else if (bolt_ask[b].element == ELEMENT_FROST)
+			emit_frost(2 + b, bolt_ask[b].from, bolt_ask[b].to, dt);
+		else
+			emit_flames(2 + b, bolt_ask[b].from, bolt_ask[b].to, dt, 1);
+	bolt_asks = 0;
 	// Fire Runes: a burning sigil on the ground, turning; a burst where one is set off
 	for (int i = 0; i < fx->runes; i++) {
 		const float grow = fminf(1.0f, fx->rune_age[i] / 0.5f), pulse = 0.85f + 0.15f * sinf(t * 5.0f + i);
@@ -559,8 +712,8 @@ void spellfx_update(float dt, float t, const MagicFx *fx, const float palms[2][3
 			tint(r, 90, 50, 120, 255 * u);
 		}
 	}
-	// Candlelight: a cool ball of light with faint rays
-	if (fx->candle) {
+	// Candlelight: a cool ball of light with faint rays (carried, with Skyrim's own art: that's drawn instead)
+	if (fx->candle && !fx->candle_art) {
 		const float flicker = 0.9f + 0.1f * sinf(t * 5.0f);
 		tint(sprite(world, &nworld, MAX_SPRITES, SPRITE_WHITE, fx->candle_pos, 0.55f * flicker), 85, 90, 115, 255);
 		tint(sprite(world, &nworld, MAX_SPRITES, SPRITE_WHITE, fx->candle_pos, 0.16f), 128, 128, 128, 255);
@@ -570,8 +723,11 @@ void spellfx_update(float dt, float t, const MagicFx *fx, const float palms[2][3
 			tint(r, 45, 48, 62, 255);
 		}
 	}
-	// The readied spell in the hand(s): with the world in third person, over the arms in first
+	// The readied spell in the hand(s): Skyrim's own look of it where it has one (hand_art), else
+	// ours; with the world in third person, over the arms in first
 	for (int h = 0; h < 2; h++) {
+		if (hand_art(h, &hand[h], palms[h], third_person, dt))
+			continue;
 		if (hand[h].spell < 0)
 			continue;
 		if (third_person)
@@ -662,37 +818,74 @@ void spellfx_word(const float from[3], const float to[3], float dt) {
 // A dragon's soul as Skyrim draws it: streams of light out of the body, arcing up and over and
 // down into you - each a bright head running along its curve, its tail fading behind it (the
 // path there to see, not loose sparks). t: seconds since it began
-#define SOUL_STREAMS 8
-#define SOUL_STREAM_DOTS 34
+#define SOUL_STREAMS 10       // a dragon's soul: ten ribbons of light (the user's ask, Dec 19: soft, as Skyrim's, with a turn of its own)...
+#define SOUL_RIBBON_SEGS 12   // ...each drawn as this many overlapping streaks, head to tail...
+#define SOUL_RIBBON_LEN 0.2f  // ...this much of the way long...
+#define SOUL_SPIRAL_M 0.6f    // ...winding round its path this wide at the middle of the way (none at the ends)...
+#define SOUL_SPIRAL_TURNS 2.0f // ...this many times, the whole turning slowly as it flies
 
 void spellfx_soul_stream(const float from[3], float spread, const float to[3], float t) {
 	memcpy(soul_ask.from, from, sizeof(soul_ask.from)), memcpy(soul_ask.to, to, sizeof(soul_ask.to));
 	soul_ask.spread = spread, soul_ask.t = t, soul_ask.on = 1;
 }
 
+// Where a ribbon is at u (0: leaving the body, 1: at your chest): along its arc, wound round it
+static void soul_at(const float p0[3], const float p1[3], const float p2[3], const float to[3], float u, float turn, float out[3]) {
+	const float v = 1.0f - u, b0 = v * v * v, b1 = 3.0f * v * v * u, b2 = 3.0f * v * u * u, b3 = u * u * u;
+	const float d0 = -3.0f * v * v, d1 = 3.0f * v * v - 6.0f * u * v, d2 = 6.0f * u * v - 3.0f * u * u, d3 = 3.0f * u * u;
+	float tan_[3];
+	for (int c = 0; c < 3; c++)
+		out[c] = b0 * p0[c] + b1 * p1[c] + b2 * p2[c] + b3 * to[c], tan_[c] = d0 * p0[c] + d1 * p1[c] + d2 * p2[c] + d3 * to[c];
+	const float tl = sqrtf(tan_[0] * tan_[0] + tan_[1] * tan_[1] + tan_[2] * tan_[2]) + 1e-4f;
+	const float t0 = tan_[0] / tl, t1 = tan_[1] / tl, t2 = tan_[2] / tl;
+	float n0 = -t2, n2 = t0; // (across the way, level: tangent x up)
+	const float nl = sqrtf(n0 * n0 + n2 * n2) + 1e-4f;
+	n0 /= nl, n2 /= nl;
+	const float b0x = t1 * n2, b1y = t2 * n0 - t0 * n2, b2z = -t1 * n0; // (and the third: tangent x across)
+	const float r = SOUL_SPIRAL_M * sinf((float)M_PI * u), th = turn + u * SOUL_SPIRAL_TURNS * 2.0f * (float)M_PI;
+	out[0] += r * (cosf(th) * n0 + sinf(th) * b0x), out[1] += r * sinf(th) * b1y, out[2] += r * (cosf(th) * n2 + sinf(th) * b2z);
+}
+
 static void soul_streams(const float from[3], float spread, const float to[3], float t) {
+	const float in = fminf(1.0f, t / 0.8f), out_ = fminf(1.0f, fmaxf(0.0f, (5.5f - t) / 0.7f)); // (rising, then drawn in)
 	for (int k = 0; k < SOUL_STREAMS; k++) {
-		// (each its own: where on the body it leaves, how high it arcs, which side it swings)
+		// (each its own: where on the body it leaves, how high it arcs, which side it swings, which way it winds)
 		const float a = (float)k * 2.39996f, along = sinf(a * 1.7f) * spread, side = cosf(a * 2.3f) * spread * 0.6f;
 		const float p0[3] = {from[0] + along, from[1] + 0.5f + 0.4f * sinf(a), from[2] + side};
-		const float lift = 5.0f + 3.0f * (0.5f + 0.5f * sinf(a * 3.1f));
-		const float swing = 3.0f * cosf(a * 1.3f);
+		const float lift = 4.0f + 3.0f * (0.5f + 0.5f * sinf(a * 3.1f));
+		const float swing = 2.6f * cosf(a * 1.3f);
 		const float dx = to[0] - p0[0], dz = to[2] - p0[2], dl = sqrtf(dx * dx + dz * dz) + 1e-3f;
 		const float nx = -dz / dl, nz = dx / dl; // (across the way: the arc's swing)
 		const float p1[3] = {p0[0] + dx * 0.25f + nx * swing, p0[1] + lift, p0[2] + dz * 0.25f + nz * swing};
 		const float p2[3] = {to[0] - dx * 0.25f - nx * swing * 0.5f, to[1] + lift * 0.5f, to[2] - dz * 0.25f - nz * swing * 0.5f};
-		const float speed = 0.38f + 0.06f * (float)(k % 3);
-		for (int i = 0; i < SOUL_STREAM_DOTS; i++) {
-			float u = t * speed + (float)k * 0.137f - (float)i * 0.016f;
-			u -= floorf(u);
-			const float v = 1.0f - u, b0 = v * v * v, b1 = 3.0f * v * v * u, b2 = 3.0f * v * u * u, b3 = u * u * u;
+		const float speed = 0.3f + 0.05f * (float)(k % 3), turn = a + t * ((k & 1) ? 1.3f : -1.3f);
+		float head = t * speed + (float)k * 0.1f;
+		head -= floorf(head);
+		head = head * (1.0f + SOUL_RIBBON_LEN); // (its tail leaves the body as its head comes; the head on into you)
+		float prev[3];
+		int have = 0;
+		for (int i = 0; i <= SOUL_RIBBON_SEGS; i++) {
+			const float f = (float)i / SOUL_RIBBON_SEGS, u = head - f * SOUL_RIBBON_LEN; // (f: 0 the head, 1 the tail)
+			if (u < 0.0f || u > 1.0f) {
+				have = 0;
+				continue;
+			}
 			float at[3];
-			for (int c = 0; c < 3; c++)
-				at[c] = b0 * p0[c] + b1 * p1[c] + b2 * p2[c] + b3 * to[c];
-			const float head = 1.0f - (float)i / SOUL_STREAM_DOTS; // (1 at the head, fading down the tail)
-			const float size = 0.16f + 0.3f * head * head;
-			tint(sprite(world, &nworld, MAX_SPRITES, SPRITE_GLOW, at, size), 255.0f, 135.0f + 85.0f * head,
-			     40.0f + 110.0f * head * head, 90.0f + 165.0f * head);
+			soul_at(p0, p1, p2, to, u, turn, at);
+			if (have) { // (each streak run on past its ends - over its neighbours: one band, not beads)
+				float e0[3], e1[3];
+				for (int c = 0; c < 3; c++) {
+					const float m = (prev[c] + at[c]) * 0.5f, h = (at[c] - prev[c]) * 0.5f * 1.9f;
+					e0[c] = m - h, e1[c] = m + h;
+				}
+				const float w = 0.08f + 0.34f * (1.0f - f) * (1.0f - f), fade = (1.0f - f) * in * out_ * (u > 0.9f ? (1.0f - u) * 10.0f : 1.0f);
+				tint(streak(SPRITE_GLOW, e0, e1, w * 2.2f), 255.0f, 150.0f + 70.0f * (1.0f - f), 50.0f + 90.0f * (1.0f - f) * (1.0f - f),
+				     95.0f * fade); // (its soft glow, gold to ember)
+				if (f < 0.5f)
+					tint(streak(SPRITE_WHITE, e0, e1, w * 0.35f), 255.0f, 236.0f, 190.0f, 200.0f * fade * (1.0f - 2.0f * f)); // (its bright
+				// thread, toward the head)
+			}
+			memcpy(prev, at, sizeof(prev)), have = 1;
 		}
 	}
 }
@@ -700,7 +893,7 @@ static void soul_streams(const float from[3], float spread, const float to[3], f
 // Clairvoyance: Skyrim's guide (ClairvoyanceHazard, Magic\GuideHazard01.nif) - wisps running
 // along the way to what you're after, leaving a glowing mist that hangs a moment and fades
 #define GUIDE_WISPS 4
-#define GUIDE_POINTS 64
+#define GUIDE_POINTS 160 // (the way in steps of a few metres: main lifts each over the ground)
 #define GUIDE_SPEED 9.0f
 static struct {
 	float pts[GUIDE_POINTS][3];
@@ -820,4 +1013,70 @@ void spellfx_floor_word(const float at[3], float strength) {
 void spellfx_wall_glow(const float at[3], float strength) {
 	memcpy(wall_ask.at, at, sizeof(wall_ask.at));
 	wall_ask.strength = strength, wall_ask.on = 1;
+}
+
+// The Magic menu's showcase: the chosen spell's light, large, hanging where the list leaves room (main.c, over the menus'
+// dark backdrop) - Skyrim's own effect sprites, as the spell's hand effect looks, a few times the size and turning slowly
+int spellfx_showcase(ObjectsSprite *list, int cap, const float at[3], int look, float t) {
+	int n = 0;
+	const float flicker = 0.88f + 0.12f * sinf(t * 13.0f) * sinf(t * 7.1f), breathe = 0.94f + 0.06f * sinf(t * 1.6f);
+	ObjectsSprite *s;
+	switch (look) {
+	case SHOW_FIRE:
+		tint(sprite(list, &n, cap, SPRITE_GLOW, at, 1.5f * flicker), 120, 62, 24, 255);
+		for (int k = 0; k < 3; k++) { // (fireballs rolling about each other)
+			const float a = t * 1.4f + k * 2.094f, p[3] = {at[0] + cosf(a) * 0.07f, at[1] + sinf(a * 1.3f) * 0.05f, at[2]};
+			s = sprite(list, &n, cap, SPRITE_FLAME, p, (0.66f - k * 0.1f) * flicker);
+			if (s)
+				s->frame = (uint8_t)((int)(t * FLAME_FPS) + k * 11), s->angle = t * (0.9f + k * 0.4f) + k, tint(s, 140, 120, 95, 220);
+		}
+		s = sprite(list, &n, cap, SPRITE_FIRE, (const float[3]){at[0], at[1] + 0.12f, at[2]}, 0.66f * flicker);
+		if (s)
+			s->frame = (uint8_t)(t * 12.0f), tint(s, 140, 115, 85, 230);
+		break;
+	case SHOW_FROST:
+		tint(sprite(list, &n, cap, SPRITE_WHITE, at, 1.0f * breathe), 40, 70, 110, 255);
+		tint(sprite(list, &n, cap, SPRITE_WHITE, at, 0.35f), 150, 180, 210, 255);
+		for (int k = 0; k < 2; k++) {
+			s = sprite(list, &n, cap, SPRITE_RAYS, at, (0.9f - k * 0.3f) * breathe);
+			if (s)
+				s->angle = t * (k ? -0.4f : 0.3f), tint(s, 120, 160, 210, 190);
+		}
+		s = sprite(list, &n, cap, SPRITE_SPARKS, at, 0.8f);
+		if (s)
+			s->angle = t * 0.5f, tint(s, 190, 215, 240, 200);
+		break;
+	case SHOW_SHOCK:
+		tint(sprite(list, &n, cap, SPRITE_WHITE, at, 0.95f * flicker), 60, 50, 130, 255);
+		for (int k = 0; k < 3; k++) {
+			s = sprite(list, &n, cap, SPRITE_ARCS, at, (0.75f - k * 0.15f) * flicker);
+			if (s)
+				s->frame = (uint8_t)((int)(t * 24.0f) + k * 2), s->angle = t * 7.0f * (k & 1 ? -1.0f : 1.0f) + k, tint(s, 175, 170, 255, 255);
+		}
+		break;
+	case SHOW_HEAL:
+	case SHOW_POWER:
+		tint(sprite(list, &n, cap, SPRITE_WHITE, at, 0.95f * breathe), 130, 112, 62, 255);
+		tint(sprite(list, &n, cap, SPRITE_WHITE, at, 0.32f), 140, 136, 112, 255);
+		for (int k = 0; k < 2; k++) {
+			s = sprite(list, &n, cap, SPRITE_RAYS, at, (1.5f - k * 0.45f) * breathe);
+			if (s)
+				s->angle = t * (k ? -0.5f : 0.35f) + k, tint(s, 110, 96, 50, k ? 170 : 200);
+		}
+		break;
+	default: { // (Illusion violet, Conjuration violet-green, Alteration pale blue, a shout's cold blue)
+		static const uint8_t col[4][3] = {{110, 60, 150}, {90, 70, 140}, {90, 120, 160}, {80, 120, 190}};
+		const int c = look == SHOW_ILLUSION ? 0 : look == SHOW_CONJURE ? 1 : look == SHOW_ALTER ? 2 : 3;
+		tint(sprite(list, &n, cap, SPRITE_WHITE, at, 1.0f * breathe), col[c][0] * 0.55f, col[c][1] * 0.55f, col[c][2] * 0.55f, 255);
+		tint(sprite(list, &n, cap, SPRITE_WHITE, at, 0.3f), col[c][0] + 60, col[c][1] + 60, col[c][2] + 60, 255);
+		s = sprite(list, &n, cap, SPRITE_RAYS, at, 1.2f * breathe);
+		if (s)
+			s->angle = t * 0.3f, tint(s, col[c][0], col[c][1], col[c][2], 170);
+		s = sprite(list, &n, cap, SPRITE_SPARKS, at, 0.9f);
+		if (s)
+			s->angle = -t * 0.4f, tint(s, col[c][0] + 50, col[c][1] + 50, col[c][2] + 50, 170);
+		break;
+	}
+	}
+	return n;
 }

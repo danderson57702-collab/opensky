@@ -53,8 +53,8 @@ def _read_skin_data(nif, idx):
     for _ in range(nb):
         rot = r.unpack("9f"); trans = r.unpack("3f"); scale = r.f32()
         r.unpack("4f")  # bounding sphere
+        nv = r.u16()    # (always there; its weights only with has_weights - a tree's bones came out as garbage)
         if has_weights:
-            nv = r.u16()
             r.p += nv * 6
         bones.append(_transform(rot, trans, scale))
     return overall, bones

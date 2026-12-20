@@ -31,6 +31,9 @@ typedef struct {
 	int flames, healing;  // casting Flames / Healing this frame
 	int sparks;           // casting Sparks
 	int frost;            // casting Frostbite (its stream: to flame_to)
+	const char *art;      // its spell's key, for Skyrim's look of it (fxmodel: fxm_spell_art); "" none
+	int held;             // held by the second (a stream, a ward) this frame
+	int fired;            // cast this frame (let go once charged, or pressed)
 } MagicHand;
 
 typedef struct {
@@ -39,6 +42,7 @@ typedef struct {
 	int flame_hit;        // ... against something
 	int candle;           // Candlelight is lit: its light floats at candle_pos
 	float candle_pos[3];
+	int candle_art;       // ... carried, with Candlelight's own art about it (bodyart.c): our orb not drawn
 	float spark_to[3];    // where Sparks' lightning stops
 	int spark_hit;
 	int runes;            // Fire Runes lying in wait: where, how long they've lain
@@ -56,6 +60,7 @@ void magic_init(const char *pack_dir); // (pack/spells.txt: Skyrim's costs and m
 float magic_cost(int spell);         // with the player's perks (per second when held)
 int magic_count(void);
 const char *magic_name(int spell);
+const char *magic_key(int spell); // (its editor id: "Flames", "ConjureFamiliar" - its art's, magicfx)
 const char *magic_detail(int spell); // ("Alteration, 21 magicka")
 int magic_hand(int hand);            // the spell in a hand, -1 none
 int magic_dual_casting(void);
@@ -68,6 +73,10 @@ void magic_set_scroll(int hand, int item);
 float magic_armour_bonus(void);
 const char *magic_bound_name(void); // (the bound weapon now in hand: its item's name - "Bound Bow")
 float magic_ward(void);             // a ward held up: its strength (0 none)
+// Spell damage on you meets your ward (a bolt, a dragon's breath): what gets through. It stops them, flaring,
+// till it has stopped more than its strength - then it breaks (down till you cast it again), the rest through
+float magic_ward_take(float damage);
+int magic_destruction_aimed(void); // (a Destruction spell readying or cast in a hand now: a mage's ward goes up against it)
 int magic_guiding(void);              // Clairvoyance held: the way to the objective shown
 float magic_detect(int *undead);    // Detect Life / Dead held: its range (0 not); undead: the dead's
 int magic_take_telekinesis(void);   // Telekinesis held this frame      // a scroll's armour (Ironflesh) while it lasts

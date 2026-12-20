@@ -1,5 +1,83 @@
+diff --git a/source/custom_shaders.c b/source/custom_shaders.c
+index e5b3d82..236edbd 100644
+--- a/source/custom_shaders.c
++++ b/source/custom_shaders.c
+@@ -3628,3 +3628,11 @@ void vglShaderGxpBinary(GLsizei count, const GLuint *handles, const void *binary
+ 	sceGxmShaderPatcherRegisterProgram(gxm_shader_patcher, s->prog, &s->id);
+ 	s->unif_buf_size = sceGxmProgramGetDefaultUniformBufferSize(s->prog);
+ }
++
++// OpenSKY patch: a compiled shader's sceGxm program, for the game's native drawing (native.c) - compiled through
++// vitaGL (its compiler calls and its shader cache) and used with the game's own sceGxm calls
++const SceGxmProgram *vglNativeShaderProgram(GLuint handle) {
++	if (handle < 1 || handle > MAX_CUSTOM_SHADERS || !shaders[handle - 1])
++		return NULL;
++	return shaders[handle - 1]->prog;
++}
+diff --git a/source/native.c b/source/native.c
+new file mode 100644
+index 0000000..3aeb18c
+--- /dev/null
++++ b/source/native.c
+@@ -0,0 +1,56 @@
++/*
++ * OpenSKY patch: native sceGxm drawing inside vitaGL's frame.
++ *
++ * The game draws its heaviest passes (the world's buildings, rocks, trees) with its own
++ * sceGxm programs and calls, in the scene vitaGL has open, and leaves the rest to vitaGL.
++ * These few calls hand it what it needs: the context and patcher, the GPU addresses of
++ * GL buffers and textures (marked used this frame, so vitaGL's deferred frees wait for
++ * the GPU), uniform memory from vitaGL's own pool, and vitaGL's uniforms put back after.
++ */
++#include "shared.h"
++
++SceGxmContext *vglNativeContext(void) {
++	return gxm_context;
++}
++
++SceGxmShaderPatcher *vglNativePatcher(void) {
++	return gxm_shader_patcher;
++}
++
++SceGxmMultisampleMode vglNativeMsaa(void) {
++	return msaa_mode;
++}
++
++// Opens the scene for the framebuffer bound now, if vitaGL hasn't yet (it does so lazily, at a draw)
++void vglNativeBegin(void) {
++	scene_reset();
++}
++
++// After native draws: vitaGL's last default uniform buffers bound again (its next draw may not upload new ones)
++void vglNativeEnd(void) {
++	vglRestoreVertexUniformBuffer();
++	vglRestoreFragmentUniformBuffer();
++}
++
++void *vglNativeBuffer(GLuint id) {
++	vbo *b = (vbo *)id;
++	if (!b)
++		return NULL;
++	b->last_frame = vgl_framecount;
++	return b->ptr;
++}
++
++SceGxmTexture *vglNativeTexture(GLuint id) {
++	texture *t = &texture_slots[id];
++	if (t->status != TEX_VALID)
++		return NULL; // (no data yet, or none: a draw with it would read nothing the GPU can reach)
++#ifndef TEXTURES_SPEEDHACK
++	t->last_frame = vgl_framecount;
++#endif
++	return &t->gxm_tex;
++}
++
++void *vglNativeUniforms(uint32_t size) { // (16-byte aligned)
++	uintptr_t p = (uintptr_t)vglReserveUniformCircularPoolBuffer(size + 16);
++	return (void *)((p + 15) & ~(uintptr_t)15);
++}
 diff --git a/source/shared.h b/source/shared.h
-index 6954fa3..5bc8777 100644
+index 6954fa3..138ef55 100644
 --- a/source/shared.h
 +++ b/source/shared.h
 @@ -201,6 +201,7 @@ typedef struct texture {
@@ -11,7 +89,7 @@ index 6954fa3..5bc8777 100644
  	uint8_t faces_counter;
  	GLboolean use_mips;
 diff --git a/source/utils/gpu_utils.c b/source/utils/gpu_utils.c
-index 4464db5..def6495 100644
+index 4464db5..504bb3a 100644
 --- a/source/utils/gpu_utils.c
 +++ b/source/utils/gpu_utils.c
 @@ -23,6 +23,14 @@
@@ -29,7 +107,42 @@ index 4464db5..def6495 100644
  #include "texture_swizzler.h"
  
  #ifdef HAVE_TEX_CACHE
-@@ -695,9 +703,12 @@ void gpu_alloc_compressed_texture(int32_t mip_level, uint32_t w, uint32_t h, Sce
+@@ -88,11 +96,19 @@ void dxt_compress(uint8_t *dst, uint8_t *src, int w, int h, int isdxt5) {
+ 	}
+ }
+ 
++// OpenSKY: running totals of where allocations landed that missed their preferred memory (vglSpillStats)
++static uint32_t spill_cpu_in_vram_kb, spill_cpu_in_vram_n, spill_gpu_out_of_vram_kb, spill_gpu_out_of_vram_n, spill_gpu_external_kb;
++void vglSpillStats(uint32_t *out) {
++	out[0] = spill_cpu_in_vram_kb, out[1] = spill_cpu_in_vram_n, out[2] = spill_gpu_out_of_vram_kb, out[3] = spill_gpu_out_of_vram_n;
++	out[4] = spill_gpu_external_kb;
++}
++
+ static inline __attribute__((always_inline)) void *gpu_alloc_mapped_aligned_for_cpu_inner(size_t alignment, size_t size) {
+ 	void *res;
+ 	vgl_alloc_attempt(alignment, size, VGL_MEM_RAM)
+ 	vgl_alloc_attempt(alignment, size, VGL_MEM_PHYCONT)
+ 	vgl_alloc_attempt(alignment, size, VGL_MEM_BUDGET)
++	spill_cpu_in_vram_kb += (size + 1023) >> 10, spill_cpu_in_vram_n++;
+ 	vgl_alloc_attempt(alignment, size, VGL_MEM_VRAM)
+ 	if (use_extra_mem) {
+ 		res = vgl_memalign(alignment, size, VGL_MEM_EXTERNAL);
+@@ -103,11 +119,14 @@ static inline __attribute__((always_inline)) void *gpu_alloc_mapped_aligned_for_
+ static inline __attribute__((always_inline)) void *gpu_alloc_mapped_aligned_for_gpu_inner(size_t alignment, size_t size) {
+ 	void *res;
+ 	vgl_alloc_attempt(alignment, size, VGL_MEM_VRAM)
++	spill_gpu_out_of_vram_kb += (size + 1023) >> 10, spill_gpu_out_of_vram_n++;
+ 	vgl_alloc_attempt(alignment, size, VGL_MEM_RAM)
+ 	vgl_alloc_attempt(alignment, size, VGL_MEM_PHYCONT)
+ 	vgl_alloc_attempt(alignment, size, VGL_MEM_BUDGET)
+ 	if (use_extra_mem) {
+ 		res = vgl_memalign(alignment, size, VGL_MEM_EXTERNAL);
++		if (res)
++			spill_gpu_external_kb += (size + 1023) >> 10;
+ 	}
+ 	return res;
+ }
+@@ -695,9 +714,12 @@ void gpu_alloc_compressed_texture(int32_t mip_level, uint32_t w, uint32_t h, Sce
  		tex_width = max_width;
  		tex_height = max_height;
  
@@ -44,7 +157,7 @@ index 4464db5..def6495 100644
  			texture_data = vgl_realloc(tex->data, tex_size);
  			if (!texture_data) {
  				// Reallocation in the same mspace failed, try manually.
-@@ -709,12 +720,20 @@ void gpu_alloc_compressed_texture(int32_t mip_level, uint32_t w, uint32_t h, Sce
+@@ -709,12 +731,20 @@ void gpu_alloc_compressed_texture(int32_t mip_level, uint32_t w, uint32_t h, Sce
  
  			// Set new mip count.
  			mip_count = mip_level;
@@ -66,7 +179,7 @@ index 4464db5..def6495 100644
  	}
  
  	// Initializing texture data buffer
-@@ -737,7 +756,7 @@ void gpu_alloc_compressed_texture(int32_t mip_level, uint32_t w, uint32_t h, Sce
+@@ -737,7 +767,7 @@ void gpu_alloc_compressed_texture(int32_t mip_level, uint32_t w, uint32_t h, Sce
  				case SCE_GXM_TEXTURE_FORMAT_UBC2_ABGR:
  				case SCE_GXM_TEXTURE_FORMAT_UBC3_ABGR:
  				case SCE_GXM_TEXTURE_FORMAT_UBC5_GR:
@@ -75,7 +188,7 @@ index 4464db5..def6495 100644
  #ifdef TEXTURE_UPLOADS_SPEEDHACK
  						void *mapped_src = data;
  #else
-@@ -770,7 +789,7 @@ void gpu_alloc_compressed_texture(int32_t mip_level, uint32_t w, uint32_t h, Sce
+@@ -770,7 +800,7 @@ void gpu_alloc_compressed_texture(int32_t mip_level, uint32_t w, uint32_t h, Sce
  					}
  					break;
  				default:
@@ -97,7 +210,7 @@ index 8abf57b..4b87cf0 100644
  #ifndef TEXTURES_SPEEDHACK
  		if (vgl_framecount - tex->last_frame > FRAME_PURGE_FREQ) {
 diff --git a/source/utils/gxm_utils.c b/source/utils/gxm_utils.c
-index 61803f3..0e5c39f 100644
+index 61803f3..0169c5a 100644
 --- a/source/utils/gxm_utils.c
 +++ b/source/utils/gxm_utils.c
 @@ -28,7 +28,7 @@
@@ -121,3 +234,18 @@ index 61803f3..0e5c39f 100644
  	if (unif_idx + size >= UNIFORM_CIRCULAR_POOL_SIZE) {
  #ifndef SKIP_ERROR_HANDLING
  		static uint32_t last_frame_swap = 0;
+diff --git a/source/vitaGL.h b/source/vitaGL.h
+index eeec610..48b1e8f 100644
+--- a/source/vitaGL.h
++++ b/source/vitaGL.h
+@@ -1218,6 +1218,10 @@ size_t vglMemFree(vglMemType type);
+ // Gets the total amount of free and used memory in a given internal memory pool.
+ size_t vglMemTotal(vglMemType type);
+ 
++// OpenSKY: running totals since start (KB, count): CPU-written data put in CDRAM, GPU data that missed CDRAM, the part of
++// that in the newlib heap
++void vglSpillStats(uint32_t *out);
++
+ // Replaces original texture data pointer with a new one in a GL texture.
+ void vglOverloadTexDataPointer(GLenum target, void *data);
+ 

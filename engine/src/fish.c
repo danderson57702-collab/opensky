@@ -35,7 +35,13 @@ typedef struct {
 	float len, zmin, zmax; // body along model z (the head at +z)
 	float uv_c[2], uv_e;   // uv quantization
 	int leaps;             // a waterfall salmon
+	// Per vertex, worked out once (FISH_PRE floats): the tail's swing (its reach, and the wave's phase as cos, sin),
+	// the light that doesn't turn with it (ambient by the normal's up, tinted) and the sun's share, and the normal -
+	// a frame then costs a few multiplies a vertex, not a sine and the light's sums (~1.5-4 ms on the Vita's main core)
+	float *pre[4];
+	int16_t *uv[4];
 } FishModel;
+#define FISH_PRE 12
 
 static FishModel models[FISH_MODELS];
 static char pack[128];
@@ -84,6 +90,32 @@ static FishModel *model_for(int index) {
 		f->len = fmaxf(f->zmax - f->zmin, 0.05f);
 		f->uv_c[0] = (umin[0] + umax[0]) * 0.5f, f->uv_c[1] = (umin[1] + umax[1]) * 0.5f;
 		f->uv_e = fmaxf(fmaxf(umax[0] - umin[0], umax[1] - umin[1]) * 0.5f, 1e-3f);
+		float lp[16];
+		lighting_bake_params(lp); // (lighting_bake's: ground, sky, sun, its direction)
+		for (int s = 0; s < f->mesh.submesh_count && s < 4; s++) {
+			const SkmSubmesh *sm = &f->mesh.submeshes[s];
+			f->pre[s] = malloc(sm->vertex_count * FISH_PRE * sizeof(float));
+			f->uv[s] = malloc(sm->vertex_count * 2 * sizeof(int16_t));
+			if (!f->pre[s] || !f->uv[s]) {
+				free(f->pre[s]), free(f->uv[s]);
+				f->pre[s] = NULL, f->uv[s] = NULL;
+				continue;
+			}
+			for (uint32_t v = 0; v < sm->vertex_count; v++) {
+				const SkmVertex *p = &sm->vertices[v];
+				float *o = &f->pre[s][v * FISH_PRE];
+				const float from_head = (f->zmax - p->pos[2]) / f->len, k = from_head * WIGGLE_WAVES * 6.2831853f;
+				o[0] = WIGGLE_M * from_head * from_head, o[1] = cosf(k), o[2] = sinf(k);
+				const float nx = p->n[0] / 127.0f, ny = p->n[1] / 127.0f, nz = p->n[2] / 127.0f, hemi = ny * 0.5f + 0.5f;
+				for (int i = 0; i < 3; i++) {
+					const float tint = p->col[i] / 255.0f * 0.5f;
+					o[3 + i] = (lp[i] + (lp[4 + i] - lp[i]) * hemi) * tint, o[6 + i] = lp[8 + i] * tint;
+				}
+				o[9] = nx, o[10] = ny, o[11] = nz;
+				f->uv[s][v * 2] = (int16_t)((p->uv[0] - f->uv_c[0]) / f->uv_e * 32767.0f);
+				f->uv[s][v * 2 + 1] = (int16_t)((p->uv[1] - f->uv_c[1]) / f->uv_e * 32767.0f);
+			}
+		}
 		return f;
 	}
 	return NULL;
@@ -133,15 +165,26 @@ void fish_draw(float cam_x, float cam_z, float time_s) {
 		const float cp = cosf(pitch), sp = sinf(pitch);
 		const float q = 32767.0f / QUANT_M;
 		const float beat = time_s * WIGGLE_HZ * 6.2831853f + hash01(f->id * 23u + 7u) * 6.28f;
+		const float sb = sinf(beat), cb = cosf(beat); // (sin(beat - k) = sin beat cos k - cos beat sin k)
+		{ // (out of view: not posed, not drawn)
+			const float reach = (fm->zmax - fm->zmin) * scale + 1.5f;
+			const float mn[3] = {cx - reach, cy - reach, cz - reach}, mx[3] = {cx + reach, cy + reach + LEAP_HEIGHT_M, cz + reach};
+			if (!objects_box_in_view(mn, mx))
+				continue;
+		}
+		float lp[16];
+		lighting_bake_params(lp);
 		for (int s = 0; s < fm->mesh.submesh_count && s < 4 && nd < FISH_MAX * 4; s++) {
 			const SkmSubmesh *sm = &fm->mesh.submeshes[s];
+			if (!fm->pre[s])
+				continue;
 			ObjectVertex *out = verts + used;
-			for (uint32_t v = 0; v < sm->vertex_count; v++) {
+			const float *pre = fm->pre[s];
+			const int16_t *uv = fm->uv[s];
+			for (uint32_t v = 0; v < sm->vertex_count; v++, pre += FISH_PRE) {
 				const SkmVertex *p = &sm->vertices[v];
 				// The wave travels from head to tail, growing toward the tail
-				float from_head = (fm->zmax - p->pos[2]) / fm->len; // 0 head .. 1 tail
-				float swing = WIGGLE_M * from_head * from_head *
-				              sinf(beat - from_head * WIGGLE_WAVES * 6.2831853f);
+				const float swing = pre[0] * (sb * pre[1] - cb * pre[2]);
 				float lx = (p->pos[0] + swing) * scale, ly = p->pos[1] * scale, lz = p->pos[2] * scale;
 				// Pitch about x, then heading: model +z -> (hx, hz)
 				float y2 = ly * cp + lz * sp, z2 = -ly * sp + lz * cp;
@@ -151,13 +194,14 @@ void fish_draw(float cam_x, float cam_z, float time_s) {
 				o->y = (int16_t)fmaxf(-32767.0f, fminf(32767.0f, y2 * q));
 				o->z = (int16_t)fmaxf(-32767.0f, fminf(32767.0f, wz * q));
 				o->pad = 0;
-				o->u = (int16_t)((p->uv[0] - fm->uv_c[0]) / fm->uv_e * 32767.0f);
-				o->v = (int16_t)((p->uv[1] - fm->uv_c[1]) / fm->uv_e * 32767.0f);
-				float nx = p->n[0] / 127.0f, ny = p->n[1] / 127.0f, nz = p->n[2] / 127.0f;
-				float n3[3] = {nx * hz + nz * hx, ny, -nx * hx + nz * hz};
-				uint8_t rgb[3];
-				lighting_bake(n3, p->col[0] / 255.0f, p->col[1] / 255.0f, p->col[2] / 255.0f, rgb);
-				o->r = rgb[0], o->g = rgb[1], o->b = rgb[2], o->a = p->col[3];
+				o->u = uv[v * 2], o->v = uv[v * 2 + 1];
+				// (lighting_bake's light, its parts that don't turn with the fish worked out at load)
+				const float nx = pre[9], ny = pre[10], nz = pre[11];
+				float ndl = (nx * hz + nz * hx) * lp[12] + ny * lp[13] + (-nx * hx + nz * hz) * lp[14];
+				ndl = ndl > 0.0f ? ndl : 0.0f;
+				const float r = (pre[3] + pre[6] * ndl) * 255.0f + 0.5f, g = (pre[4] + pre[7] * ndl) * 255.0f + 0.5f, b = (pre[5] + pre[8] * ndl) * 255.0f + 0.5f;
+				o->r = (uint8_t)(r > 255.0f ? 255.0f : r), o->g = (uint8_t)(g > 255.0f ? 255.0f : g),
+				o->b = (uint8_t)(b > 255.0f ? 255.0f : b), o->a = p->col[3];
 			}
 			ObjectsDynamic *d = &draws[nd++];
 			d->vertices = out;

@@ -27,4 +27,6 @@ void furniture_set_taken(int index, int on); // (someone sat in it: not offered 
 int furniture_seat(int index, float x, float z, float pos[3], float *heading, const char **in, const char **idle,
                    const char **out);
 
+void furniture_list(void); // (a test's: the beds and bedrolls here, logged)
+
 #endif

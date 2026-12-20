@@ -45,6 +45,7 @@ Spawn points are the placed actors (outdoors in the region and in its interiors)
 """
 import math
 import os
+import re
 import struct
 import companions
 import college
@@ -60,7 +61,7 @@ from bsa import BSA
 from esm import RECORD_INITIALLY_DISABLED
 from extract_textures import SKYRIM_DATA, find
 from meshes import texture_pack_name
-from nif import NIF
+from nif import NIF, Reader
 from npcs import ACT_NONE, VERTEX_DTYPE, write_sknpc
 from skin import Skeleton, pose_shape, skinned_shapes
 
@@ -676,6 +677,39 @@ class Kinds:
                 break
         return mult
 
+    def _dragon_body(self, kept, joints):
+        """A dragon's body as Skyrim's collision has it, not its wingspan: (z from, z to, x, radius), model space -
+        the line its spine, neck, head and tail joints run along and the thickest of its skeleton's bhkCapsuleShapes.
+        (Its one radius, 0.35 of its widest span, was the wings' - 8.4 m: a tester was stopped short of the body,
+        and struck it from there.) None if the skeleton can't be read."""
+        trunk = [j for b, j in zip(kept, joints)
+                 if any(w in b.lower() for w in ("spine", "pelvis", "neck", "head", "tail")) and "wing" not in b.lower()]
+        if len(trunk) < 2:
+            return None
+        try:
+            nif = NIF(find(self.models.mesh_archives, "meshes\\actors\\dragon\\character assets\\skeleton.nif"))
+        except (KeyError, ValueError, IndexError, struct.error):
+            return None
+        radii, types = [], nif.block_types  # (each bone's capsule: collision object -> its bone, its body -> the shape)
+        for i, t in enumerate(types):
+            if t != "bhkBlendCollisionObject":
+                continue
+            r = Reader(nif.data, nif.block_offsets[i])
+            target = r.i32()
+            r.u16()
+            body = r.i32()
+            if not (0 <= target < len(types) and 0 <= body < len(types)):
+                continue
+            shape = Reader(nif.data, nif.block_offsets[body]).i32()
+            bone = nif.string(Reader(nif.data, nif.block_offsets[target]).i32()).lower()
+            if 0 <= shape < len(types) and types[shape] == "bhkCapsuleShape" and \
+                    any(w in bone for w in ("spine", "neck", "tail")):  # (the trunk's: Spine3 1.0, the tail's tip 0.18)
+                radii.append(Reader(nif.data, nif.block_offsets[shape] + 4).unpack("f")[0])
+        if not radii:
+            return None
+        zs, xs = [j[2] for j in trunk], [j[0] for j in trunk]
+        return (min(zs), max(zs), float(np.mean(xs)), max(radii) * 69.99 / UNITS_PER_METER)
+
     def creature(self, npc_gid):
         npc = self.r.npcs[npc_gid]
         race = self.r.race(npc)
@@ -731,6 +765,7 @@ class Kinds:
         verts = np.concatenate([b[2]["pos"] for b in batches])
         height = float(verts[:, 1].max() - verts[:, 1].min())
         radius = float(max(np.ptp(verts[:, 0]), np.ptp(verts[:, 2])) * 0.35)
+        body = self._dragon_body(kept, joints) if dragon_race else None
         d = race.sub("DATA")
         damage = struct.unpack_from("<f", d, 96)[0] if d and len(d) >= 104 else 5.0
         reach = struct.unpack_from("<f", d, 100)[0] / UNITS_PER_METER if d and len(d) >= 104 else 1.5
@@ -759,11 +794,11 @@ class Kinds:
             element, breath, extra = self._dragon_spells(npc)
             damage += extra
             reach = DRAGON_REACH_M
-            dragon = (element, breath, self.r.level(npc), self._dragon_bones(set_key))
+            dragon = (element, breath, self.r.level(npc), self._dragon_bones(set_key), self._flight_style(npc))
         self.kinds[key] = {"name": name, "title": title, "health": self.r.health(npc, race), "damage": damage,
                            "dragon": dragon,
                            "reach": min(max(reach, 0.8), DRAGON_REACH_M if dragon else MAX_REACH_M), "aggression": aggression, "confidence": confidence,
-                           "height": height, "radius": max(radius, 0.2), "set": set_key, "flags": flags,
+                           "height": height, "radius": max(radius, 0.2), "body": body, "set": set_key, "flags": flags,
                            "weapon": wkind, "corpse": self._corpse(title, npc), "armor": 0,
                            "power": power, "bite": bite, "bite_poison": bite_poison, "spit": spit, "scale": scale,
                            "leveling": self.r.leveling(npc, race), "shouts": shouts}
@@ -779,48 +814,96 @@ class Kinds:
         """A mage's spells (its spell list's, through its leveled lists at about LEVEL): its strongest
         aimed Destruction spell - (element 1 fire 2 frost 3 shock, damage, area m) - the creature its
         conjuration calls (the NPC's global id, 0 none) and its own healing (magnitude)."""
-        rec = self.r.template(npc, 0x8)
-        spells = []
+        return mage_spells(self.lo, self.r.template(npc, 0x8))[:3]
 
-        def take(form, plugin, depth=0):
-            r = self.lo.record(self.lo.global_id(plugin, form), types=("SPEL", "LVSP"))
-            if r is None or depth > 4:
-                return
-            if r.type == "SPEL":
-                spells.append(r)
-                return
-            best = None
-            for t, v in r.subrecords():  # (a leveled list: its highest entry within reach)
-                if t == "LVLO" and len(v) >= 8 and struct.unpack_from("<H", v)[0] <= LEVEL:
-                    best = _u32(v, 4)
-            if best is not None:
-                take(best, r.plugin, depth + 1)
-        for k, v in rec.subrecords():
-            if k == "SPLO" and len(v) == 4:
-                take(_u32(v), rec.plugin)
-        bolt, summon, heal = (0, 0.0, 0.0), 0, 0.0
-        for sp in spells:
-            mag, area, mgef, first = 0.0, 0, None, True
-            for t, v in sp.subrecords():
-                if t == "EFID" and len(v) == 4:
-                    mgef = self.lo.record(self.lo.global_id(sp.plugin, _u32(v)), types=("MGEF",))
-                elif t == "EFIT" and len(v) >= 12 and mgef is not None and first:
-                    first = False  # (its own effect: the first - those after are perks' extras, Disintegrate's 200)
-                    if (mgef.editor_id() or "").startswith("Perk"):
+    def _flight_style(self, npc):
+        """Its combat style's flight (CSTY CSFL - csDragon's for the land's dragons): hover, dive bomb and ground attack
+        chances, hover time, ground attack time, perch attack chance and time, flying attack chance. () none."""
+        src = npc if npc.sub("ZNAM") else self.r.template(npc, 0x10)  # (its own, or its template's: Use AI Data)
+        z = src.sub("ZNAM") if src else None
+        cs = self.lo.record(self.lo.global_id(src.plugin, _u32(z)), types=("CSTY",)) if z else None
+        fl = cs.sub("CSFL") if cs else None
+        return tuple(struct.unpack_from(f"<{min(len(fl) // 4, 8)}f", fl)) if fl and len(fl) >= 28 else ()
+
+    def _mage_art(self, npc):
+        """... and those spells' editor ids, for their look (magicfx), with its spells on itself: its
+        flesh spell's and cloak's (key, magnitude), its ward's and healing's keys, and whether it dual casts
+        Destruction (its perks: Skyrim's Destruction Dual Casting)."""
+        return mage_spells(self.lo, self.r.template(npc, 0x8))[3], _dual_caster(self.lo, npc)
+
+
+def _dual_caster(lo, npc):
+    for t, v in npc.subrecords():
+        if t == "PRKR" and len(v) >= 4:
+            p = lo.record(lo.global_id(npc.plugin, _u32(v)), types=("PERK",))
+            if p is not None and (p.editor_id() or "") == "DestructionDualCasting":
+                return 1
+    return 0
+
+
+ARCH_WARD, ARCH_FLESH, ARCH_CLOAK = 32, 34, 35  # (MGEF archetypes: Skyrim's ward - WardPower -, Oakflesh's, a cloak's)
+
+
+def mage_spells(lo, rec):
+    """A spell list's (rec: the NPC, or the template its spells come from) - see Kinds._mage: the bolt,
+    the summons, the healing, then {"bolt", "heal", "ward": key, "flesh", "cloak": (key, magnitude)}."""
+    spells = []
+
+    def take(form, plugin, depth=0):
+        r = lo.record(lo.global_id(plugin, form), types=("SPEL", "LVSP"))
+        if r is None or depth > 4:
+            return
+        if r.type == "SPEL":
+            spells.append(r)
+            return
+        best = None
+        for t, v in r.subrecords():  # (a leveled list: its highest entry within reach)
+            if t == "LVLO" and len(v) >= 8 and struct.unpack_from("<H", v)[0] <= LEVEL:
+                best = _u32(v, 4)
+        if best is not None:
+            take(best, r.plugin, depth + 1)
+    for k, v in rec.subrecords():
+        if k == "SPLO" and len(v) == 4:
+            take(_u32(v), rec.plugin)
+    bolt, summon, heal = (0, 0.0, 0.0), 0, 0.0
+    art = {}
+    for sp in spells:
+        mag, area, mgef, first = 0.0, 0, None, True
+        key = re.sub(r"(Left|Right)Hand$", "", sp.editor_id() or "")  # (the player's spell: its look's key - magicfx)
+        for t, v in sp.subrecords():
+            if t == "EFID" and len(v) == 4:
+                mgef = lo.record(lo.global_id(sp.plugin, _u32(v)), types=("MGEF",))
+            elif t == "EFIT" and len(v) >= 12 and mgef is not None and first:
+                first = False  # (its own effect: the first - those after are perks' extras, Disintegrate's 200)
+                if (mgef.editor_id() or "").startswith("Perk"):
+                    continue
+                mag, area = struct.unpack_from("<fI", v)
+                d = mgef.sub("DATA")
+                if not d or len(d) < 88:
+                    continue
+                resist, arch, av, delivery = struct.unpack_from("<i", d, 16)[0], _u32(d, 64), struct.unpack_from("<i", d, 68)[0], _u32(d, 84)
+                element = {41: 1, 43: 2, 42: 3}.get(resist, 0)
+                if element and delivery == 2 and mag > bolt[1]:  # (aimed: a bolt, a stream, a ball)
+                    bolt = (element, mag, area * 0.3048)
+                    art["bolt"], art["held"] = key, int(_u32(d, 80) == 2)  # (held: a stream - Flames, Sparks)
+                    proj = lo.record(lo.global_id(mgef.plugin, _u32(d, 72)), types=("PROJ",)) if _u32(d, 72) else None
+                    pd = proj.sub("DATA") if proj is not None else None
+                    art["reach"] = struct.unpack_from("<f", pd, 12)[0] / UNITS_PER_METER if pd and len(pd) >= 16 else 0.0
+                elif arch == ARCH_SUMMON and _u32(d, 8) and not summon:
+                    summon = lo.global_id(mgef.plugin, _u32(d, 8))
+                elif arch == 0 and av == 24 and delivery == 0 and not (_u32(d) & 0x5):  # (Health restored on itself: not hostile, not detrimental)
+                    if mag >= heal:
+                        art["heal"] = key
+                    heal = max(heal, mag)
+                elif delivery == 0 and arch == ARCH_WARD and av == 63 and "ward" not in art:
+                    art["ward"], art["ward_mag"] = key, mag  # (its strength: spells it stops before it breaks)
+                elif delivery == 0 and arch in (ARCH_FLESH, ARCH_CLOAK):  # (the strongest of each)
+                    slot = "flesh" if arch == ARCH_FLESH else "cloak"
+                    if arch == ARCH_FLESH and av != 39:  # (Oakflesh's: armour - DamageResist)
                         continue
-                    mag, area = struct.unpack_from("<fI", v)
-                    d = mgef.sub("DATA")
-                    if not d or len(d) < 88:
-                        continue
-                    resist, arch, av, delivery = struct.unpack_from("<i", d, 16)[0], _u32(d, 64), struct.unpack_from("<i", d, 68)[0], _u32(d, 84)
-                    element = {41: 1, 43: 2, 42: 3}.get(resist, 0)
-                    if element and delivery == 2 and mag > bolt[1]:  # (aimed: a bolt, a stream, a ball)
-                        bolt = (element, mag, area * 0.3048)
-                    elif arch == ARCH_SUMMON and _u32(d, 8) and not summon:
-                        summon = self.lo.global_id(mgef.plugin, _u32(d, 8))
-                    elif arch == 0 and av == 24 and delivery == 0 and not (_u32(d) & 0x5):  # (Health restored on itself: not hostile, not detrimental)
-                        heal = max(heal, mag)
-        return bolt, summon, heal
+                    if mag > art.get(slot, ("", -1.0))[1]:
+                        art[slot] = (key, mag)
+    return bolt, summon, heal, art
 
     def _shouts(self, npc):
         """The shouts it knows (its spell list's SHOU: Skyrim's draugr bosses - Unrelenting Force,
@@ -988,7 +1071,8 @@ class Kinds:
                            "flags": 1 | (2 if wkind in (7, 9) else 0) | (F_GUARD if hold else 0),
                            "weapon": wkind, "corpse": self._corpse(title, npc, outfit_items), "armor": armor, "hold": hold,
                            "mage": self._mage(npc) if self._same_one(npc)
-                           else ((0, 0.0, 0.0), 0, 0.0)}
+                           else ((0, 0.0, 0.0), 0, 0.0),
+                           "mage_art": self._mage_art(npc) if self._same_one(npc) else ({}, 0)}
         # (a mage's spells only from the same record as its name and race: a leveled list may pick a mage for
         # the spells and a thug for the rest - Skyrim's would be the one actor)
         if self.kinds[key]["mage"][0][0] and wkind in (0, 2):  # (a mage - no weapon, or a dagger: it casts from afar)
@@ -1402,6 +1486,13 @@ def export(lo, models, cells, pack, bounds, people, strings, inside=None, interi
         if name and at:
             horse_lines.append(f"H|{name}|{seller.lower()}|{at[0]}|{at[1]:.2f}|{at[2]:.2f}|{at[3]:.2f}|{at[4]:.3f}")
         kinds.stats["player horses" if name and at else f"player horse missing: {eid}"] += 1
+    try:  # (the saddle's height: Skyrim's rider clips hang the body from the horse's SaddleBone - feet 0.8 m under it,
+        # the head 0.7 m over - so the rider's root goes there, not on the ground, where the body sat inside the horse)
+        saddle = NIF(find(models.mesh_archives, "meshes\\actors\\horse\\character assets\\skeleton.nif")).node_world("SaddleBone")
+        if saddle is not None:
+            horse_lines.append(f"S|{saddle[1][2] / UNITS_PER_METER:.2f}")
+    except (KeyError, ValueError, IndexError, struct.error):
+        pass
     with open(os.path.join(pack, "horses.txt"), "w") as f:
         f.write("\n".join(horse_lines) + "\n")
     kinds.write_sets()
@@ -1421,14 +1512,22 @@ def export(lo, models, cells, pack, bounds, people, strings, inside=None, interi
         (element, damage, area), summon, heal = k.get("mage") or ((0, 0.0, 0.0), 0, 0.0)
         if element or summon or heal:
             called = SUMMON_KINDS.get(summon)  # (the player's conjurations made them: the same atronachs)
-            lines.append(f"M|{k['name']}|{element}|{damage:g}|{area:.2f}|{called or '-'}|{heal:g}")
+            art, dual = k.get("mage_art") or ({}, 0)  # (its spells' keys, for their look: magicfx)
+            fl, cl = art.get("flesh", ("-", 0.0)), art.get("cloak", ("-", 0.0))
+            lines.append(f"M|{k['name']}|{element}|{damage:g}|{area:.2f}|{called or '-'}|{heal:g}|{art.get('bolt', '-')}|"
+                         f"{art.get('heal', '-')}|{art.get('ward', '-')}|{fl[0]}|{fl[1]:g}|{cl[0]}|{cl[1]:g}|{dual}|"
+                         f"{art.get('held', 0)}|{art.get('ward_mag', 0.0):g}|{art.get('reach', 0.0):.1f}")
     for k in kinds.kinds.values():  # (those that shout: draugr bosses)
         if k.get("shouts"):
             lines.append(f"U|{k['name']}|{k['shouts']}")
+    for k in kinds.kinds.values():  # (a dragon's body line - z from, z to, x, radius: blocked and struck against, not its radius)
+        if k.get("body"):
+            z0, z1, x, r = k["body"]
+            lines.append(f"B|{k['name']}|{z0:.2f}|{z1:.2f}|{x:.2f}|{r:.2f}")
     for k in kinds.kinds.values():  # (dragons: breath element, damage a second, level, bones)
         if k.get("dragon"):
-            element, breath, level, bones = k["dragon"]
-            lines.append(f"G|{k['name']}|{element}|{breath:g}|{level}|{bones}")
+            element, breath, level, bones, style = (tuple(k["dragon"]) + ((),))[:5]
+            lines.append(f"G|{k['name']}|{element}|{breath:g}|{level}|{bones}" + "".join(f"|{x:.2f}" for x in style))
     with open(os.path.join(out_dir, "creatures.txt"), "w", encoding="cp1252", errors="replace") as f:
         f.write("\n".join(lines + _keep_spawn_order(prev_spawns, spawns)) + "\n")
     def ref_place(g):

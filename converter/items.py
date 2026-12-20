@@ -29,11 +29,12 @@ them (at the player's level) the first time a container is opened, as Skyrim doe
     E  index  its enchantment (a weapon's on each blow, armour's while worn): effects as a
          potion's then ":r", the actor value resisting it (41 fire, 42 shock, 43 frost, 44
          magic, -1) - the Bow of Embers' "24:10:0:1:57:41"
-    M  index  editor id  flags  base cost  archetype  av  keywords  name  description
+    M  index  editor id  flags  base cost  archetype  av  keywords  name  description  glow
          Skyrim's magic effects (MGEF) that potions, food and ingredients carry: flags its DATA
          flags (4 detrimental, 2 recover, 0x200000 power affects magnitude, 0x400000 duration),
          keywords bits (1 restores health / magicka / stamina, 2 beneficial, 4 harmful: the
-         alchemy perks ask), description with Skyrim's <mag> and <dur>
+         alchemy perks ask), description with Skyrim's <mag> and <dur>, glow the colour its
+         enchant shader shows on a weapon (RRGGBB hex, 000000 none)
     N  editor id (lowercase)  container index   (an NPC's pockets: what they carry, for
          pickpocketing; their worn outfit isn't in it)
     R  station  item made  count  parts "item:count" ...  perks needed (hex; "-": none)
@@ -387,8 +388,53 @@ class Database:
         dnam = rec.sub("DNAM")
         desc = (self.strings.get(rec.plugin, _u32(dnam), "strings") or "") if dnam and len(dnam) == 4 else ""
         clean = lambda s: s.replace("\t", " ").replace("\n", " ").replace("\r", " ")
+        glow = self._enchant_rgb(rec.plugin, _u32(d, 36)) if len(d) >= 40 else 0
         return (f"M\t{idx}\t{rec.editor_id()}\t{flags:x}\t{cost:g}\t{archetype}\t{av}\t{bits}\t"
-                f"{clean(self.name(rec))}\t{clean(desc)}")
+                f"{clean(self.name(rec))}\t{clean(desc)}\t{glow:06x}")
+
+    _ench_rgb_of = {}  # (an enchant shader's colour, worked out once)
+
+    def _enchant_rgb(self, plugin, local_id):
+        """The colour an enchantment's shader (its MGEF's Enchant Shader, an EFSH) shows on a weapon:
+        its membrane texture (ICON, a grey flame pattern) coloured through its gradient (NAM8) - the
+        texture's green picks the colour, its alpha and the gradient's how much - averaged over the
+        texture, brightest channel at full (the engine's pulse gives the strength). 0: none."""
+        if not local_id:
+            return 0
+        gid = self.lo.global_id(plugin, local_id)
+        if gid in self._ench_rgb_of:
+            return self._ench_rgb_of[gid]
+        rgb = 0
+        e = self.lo.record(gid, types=("EFSH",))
+        tex = (e.sub("ICON") or b"").split(b"\0")[0].decode("cp1252") if e else ""
+        grad = (e.sub("NAM8") or b"").split(b"\0")[0].decode("cp1252") if e else ""
+        if tex and grad:
+            import io
+            from PIL import Image
+            from extract_textures import open_texture_archives
+            if not hasattr(Database, "_arcs"):
+                Database._arcs = open_texture_archives()
+
+            def img(path):
+                path = ("textures\\" + path).lower().replace("/", "\\")
+                for b in Database._arcs:
+                    if path in b.entries:
+                        im = Image.open(io.BytesIO(b.read(path)))
+                        im.load()
+                        return np.asarray(im.convert("RGBA"), np.float32) / 255.0
+                return None
+            t, g = img(tex), img(grad)
+            if t is not None and g is not None:
+                row = g[(g.shape[0] - 1) // 2]
+                n = len(row) - 1
+                c = row[np.clip((t[..., 1] * n).round().astype(int), 0, n)]
+                w = t[..., 3] * c[..., 3]
+                mean = (c[..., :3] * w[..., None]).sum((0, 1)) / max(float(w.sum()), 1e-6)
+                if mean.max() > 0.01:
+                    r, gg, b = (mean / mean.max() * 255).round().astype(int)
+                    rgb = int(r) << 16 | int(gg) << 8 | int(b)
+        self._ench_rgb_of[gid] = rgb
+        return rgb
 
     # A scroll is its spell on paper: the engine casts it as the spell of its main effect
     # (perks.py's kinds - Blizzard's storm, Harmony's calm, a summons), at the scroll's own

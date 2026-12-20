@@ -255,9 +255,12 @@ int talk_update(float dt_s, float px, float pz, float yaw_deg, int talk_to) {
 		return 0;
 	}
 
-	// Walking up to someone: a passing hello (not too often)
-	if (quiet > 0.0f)
+	// Walking up to someone: a passing hello (not too often; looked for five times a second - a walk of everyone on
+	// the map each frame cost the Vita's main core ~1 ms)
+	static float look_t;
+	if (quiet > 0.0f || (look_t -= dt_s) > 0.0f)
 		return 0;
+	look_t = 0.2f;
 	for (int i = 0; i < n; i++) {
 		float pos[3];
 		// (not those a script has - Irileth in the fight, a follower at your side: their a line of theirs

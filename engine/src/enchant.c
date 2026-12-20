@@ -132,13 +132,30 @@ void enchant_worn_update(Vitals *v) {
 	effects_set_worn(sums, v);
 }
 
+int enchant_element(int item) {
+	ItemEffect e[ITEM_EFFECTS_MAX];
+	int resist[ITEM_EFFECTS_MAX];
+	const int n = items_type(item) == IT_WEAP ? items_enchantment(item, e, resist, ITEM_EFFECTS_MAX) : 0;
+	for (int i = 0; i < n; i++) {
+		const int el = element_of(resist[i]);
+		if (el == ELEMENT_FIRE || el == ELEMENT_FROST || el == ELEMENT_SHOCK)
+			return el;
+	}
+	return -1;
+}
+
 unsigned enchant_color(int item) {
 	ItemEffect e[ITEM_EFFECTS_MAX];
 	int resist[ITEM_EFFECTS_MAX];
 	const int n = items_type(item) == IT_WEAP ? items_enchantment(item, e, resist, ITEM_EFFECTS_MAX) : 0;
 	if (!n)
 		return 0;
-	for (int i = 0; i < n; i++)
+	for (int i = 0; i < n; i++) { // (Skyrim's: its effect's enchant shader, the colour it shows)
+		const MagicEffect *m = items_magic_effect(e[i].mgef);
+		if (m && m->glow)
+			return m->glow;
+	}
+	for (int i = 0; i < n; i++) // (none in the data: its element's)
 		switch (element_of(resist[i])) {
 		case ELEMENT_FIRE: return 0xff6a1a;
 		case ELEMENT_FROST: return 0x6ac8ff;

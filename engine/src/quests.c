@@ -8,6 +8,7 @@
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdint.h>
 #include <string.h>
 
 #include "actors.h"
@@ -158,6 +159,17 @@ static const Scene *queued;
 static int queued_i;
 static char queued_title[48];
 
+#define MAX_MAIN 64
+static char *main_names[MAX_MAIN]; // (quests.txt's M lines: Skyrim's main quests, by name)
+static int main_count;
+
+int quests_is_main(const char *name) {
+	for (int i = 0; i < main_count; i++)
+		if (name && !strcmp(main_names[i], name))
+			return 1;
+	return 0;
+}
+
 void quests_init(const char *pack_dir) {
 	creatures_set_challenger(SOLAR_GUARD_REF); // (his challenge first, not the alarm)
 	char path[256];
@@ -194,6 +206,8 @@ void quests_init(const char *pack_dir) {
 			snprintf(q->cell, sizeof(q->cell), "%s", f[2]);
 			if (sscanf(f[3], "%f\t%f\t%f\t%f", &q->pos[0], &q->pos[1], &q->pos[2], &q->heading) == 4)
 				qplace_count++;
+		} else if (f[0][0] == 'M' && f[1] && main_count < MAX_MAIN) {
+			main_names[main_count++] = strdup(f[1]);
 		} else if (f[0][0] == 'I' && f[3] && qitem_count < MAX_QITEMS) {
 			snprintf(qitems[qitem_count].name, sizeof(qitems[0].name), "%s", f[1]);
 			qitems[qitem_count].kind = f[2][0], qitems[qitem_count].index = atoi(f[3]);
@@ -231,11 +245,29 @@ int quests_item(const char *name) {
 	return kind == 'I' ? index : -1;
 }
 
+// (remembered by the name's hash: the quests ask for people by name dozens of times a frame, each a walk of the
+// ~820 on the map - ~1 ms of the Vita's main core; an answer is checked against the name, a miss kept until the
+// table changes)
 static int actor_named(const char *id) {
-	for (int i = 0; i < actors_count(); i++)
-		if (!strcmp(actors_id(i), id))
-			return i;
-	return -1;
+	static struct {
+		uint32_t h;
+		int index, count;
+	} seen[256];
+	uint32_t h = 2166136261u;
+	for (const char *c = id; *c; c++)
+		h = (h ^ (uint8_t)*c) * 16777619u;
+	const int count = actors_count();
+	typeof(&seen[0]) e = &seen[h & 255];
+	if (e->h == h && e->count == count && (e->index < 0 || !strcmp(actors_id(e->index), id)))
+		return e->index;
+	int found = -1;
+	for (int i = 0; i < count; i++)
+		if (!strcmp(actors_id(i), id)) {
+			found = i;
+			break;
+		}
+	e->h = h, e->index = found, e->count = count;
+	return found;
 }
 
 static int marker_named(const char *name, float out[2]) {
@@ -3142,7 +3174,18 @@ int quests_markers(float out[][2], int max) {
 	return n;
 }
 
-int quests_marker(float out[2]) { // (one: Clairvoyance's - the first active quest's, the main quest's before the guilds')
+int quests_marker(float out[2]) { // (one: Clairvoyance's - an active main quest's first, then the others')
+	// (beta-4: it took the first active quest in our own list's order - The Golden Claw before A Blade in the
+	// Dark - and led to Riverwood while the journal's next step was Kynesgrove)
+	for (int q = 0; q < QUEST_COUNT; q++) {
+		if (!stage[q] || stage[q] >= QUEST_DONE || !quests_is_active(NAMES[q]) || !quests_is_main(NAMES[q]))
+			continue;
+		marker_only = q;
+		const int got = main_marker(out);
+		marker_only = -1;
+		if (got)
+			return 1;
+	}
 	float m[8][2];
 	if (quests_markers(m, 8) <= 0)
 		return 0;

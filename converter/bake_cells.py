@@ -15,7 +15,7 @@ quantizes positions and UVs to 16 bits around each batch's own centre and scale.
 
 Levels written (must match engine/src/objects.c variant_radius):
   detail objects (bounding radius <= 6 m)   full
-  large objects (6..25 m)                   mid (the full mesh)
+  large objects (6..25 m)                   mid (the full mesh); so are a building's small pieces
   huge objects (> 25 m)                     mid (the full mesh) and far (LOD mesh)
 
 .skbat layout (little-endian), version 5:
@@ -51,7 +51,9 @@ LOD_FULL, LOD_MID, LOD_FAR = 0, 1, 2
 # huge ones the far LOD after that; full detail all the way out overflowed Vita3K's buffer)
 VARIANTS = ((GROUP_DETAIL, LOD_FULL), (GROUP_LARGE, LOD_FULL), (GROUP_LARGE, LOD_MID), (GROUP_HUGE, LOD_FULL),
             (GROUP_HUGE, LOD_MID), (GROUP_HUGE, LOD_FAR))
-KIND_OPAQUE, KIND_ALPHA, KIND_WATER = 0, 1, 2
+KIND_OPAQUE, KIND_ALPHA, KIND_WATER, KIND_EFFECT = 0, 1, 2, 3
+# (Skyrim's effect-shader cobwebs - their textures as extract_objects swaps them in: drawn blended, last)
+WEB_TEXTURES = ("effects_fxcobwebs", "effects_fxspiderwebs")
 ALPHA_TEST_FLAG, DOUBLE_SIDED_FLAG = 1, 2  # skmesh submesh flags
 WATER_TEXTURE = "_water"
 MAX_BATCH_VERTICES = 65535
@@ -287,6 +289,12 @@ def lighten_part(key, verts, idx):
     return _lightened[key]
 
 
+def is_building_piece(name):
+    """A small piece of a building (an alley wall between houses, a chimney, a gate, a stall, a short bridge):
+    drawn as far as the buildings, not cut off with the small things - a gap in the street far off otherwise"""
+    return name.startswith("architecture_") and "_clutter_" not in name and "_interior" not in name
+
+
 def build_variant(models, entries, group, lod, light=bake_light, ground=None, lighten=False):
     """Batches of the entries in one size group (None: all) at one detail level; light
     (normals, colors, positions) -> rgb u8 bakes the vertex light. lighten: heavy parts
@@ -311,7 +319,8 @@ def build_variant(models, entries, group, lod, light=bake_light, ground=None, li
             continue
         scale = float(np.sqrt(m9[0, 0] ** 2 + m9[1, 0] ** 2 + m9[2, 0] ** 2))
         r = full[0] * scale
-        g = GROUP_HUGE if r > HUGE_RADIUS_M else GROUP_LARGE if r > LARGE_RADIUS_M else GROUP_DETAIL
+        g = GROUP_HUGE if r > HUGE_RADIUS_M else GROUP_LARGE if r > LARGE_RADIUS_M or is_building_piece(
+            models.table[model][0]) else GROUP_DETAIL
         if group is not None and g != group:
             continue
         inv_scale = np.float32(1.0 / max(scale, 1e-6))
@@ -320,7 +329,8 @@ def build_variant(models, entries, group, lod, light=bake_light, ground=None, li
                 continue
             if lighten and len(idx) // 3 > HEAVY_PART_TRIS:
                 verts, idx = lighten_part((model, part_no), verts, idx)
-            kind = KIND_WATER if tex == WATER_TEXTURE else KIND_ALPHA if flags & ALPHA_TEST_FLAG else KIND_OPAQUE
+            kind = KIND_WATER if tex == WATER_TEXTURE else KIND_EFFECT if tex.startswith(WEB_TEXTURES) else \
+                KIND_ALPHA if flags & ALPHA_TEST_FLAG else KIND_OPAQUE
             two_sided = kind != KIND_WATER and bool(flags & DOUBLE_SIDED_FLAG)
             # (Apple's BLAS raises spurious FP warnings in float32 matmul; results are checked)
             with np.errstate(all="ignore"):
@@ -390,6 +400,25 @@ def quantize_watertight(pos):
             packed.astype(np.int16))
 
 
+def cache_order(v, idx):
+    """Triangles in the order the GPU's vertex cache likes, vertices in the order they're first used
+    (meshoptimizer): the same triangles, so the same picture, with fewer vertex-shader runs. Measured on
+    the Vita by others: shuffled vs cache-ordered indices cost 2.9x; ours ran ~1.5 vertex shaders a
+    triangle, ~1.24 after. Only for opaque and alpha-tested batches (no blending, so order is free)."""
+    import meshoptimizer
+    src = np.ascontiguousarray(idx, np.uint32)
+    opt = np.zeros_like(src)
+    meshoptimizer.optimize_vertex_cache(opt, src, vertex_count=len(v))
+    remap = np.full(len(v), -1, np.int64)
+    first = opt[np.sort(np.unique(opt, return_index=True)[1])]  # vertices in first-use order
+    remap[first] = np.arange(len(first))
+    unused = np.flatnonzero(remap < 0)
+    remap[unused] = np.arange(len(first), len(first) + len(unused))
+    out = np.empty_like(v)
+    out[remap] = v
+    return out, remap[opt].astype("<u2")
+
+
 def pack_batch(b):
     pos = np.concatenate([p[0] for p in b.parts])
     uv = np.concatenate([p[1] for p in b.parts])
@@ -401,7 +430,9 @@ def pack_batch(b):
     v["uv"] = quantize(uv, uv_centre, uv_extent)
     v["col"][:, :3] = np.concatenate([p[2] for p in b.parts])
     v["col"][:, 3] = np.concatenate([p[3] for p in b.parts])
-    idx = np.concatenate(b.indices).astype("<u2")
+    idx = np.concatenate(b.indices).reshape(-1).astype("<u2")  # (lod.py hands rows of three)
+    if b.kind in (0, 1):
+        v, idx = cache_order(v, idx)
     name = b.tex.encode("ascii")
     flow = int(b.tex.startswith("effects_fxwater"))
     out = bytearray(struct.pack("<BBBB", b.kind, flow, len(name), int(b.two_sided)) + name + b"\0" * (-len(name) % 4))

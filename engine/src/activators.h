@@ -32,6 +32,7 @@ int activators_collapse_near(const float pos[3], float radius);
 // down for good; how many
 int activators_strike(const float from[3], const float dir[3], float len);
 int activators_web_down_near(const float pos[3], float radius); // (Arvel cut down: his web gone with him) // (a bridge brought down: Helgen Keep's, behind you)
+void activators_list(void); // (a test's: the levers and chains here, logged)
 int activators_pull_near(const float pos[3], float radius); // (testing: the nearest lever pulled)
 // The nearest lever or chain that works something (not `skip`), within radius: its index (out:
 // where), or -1

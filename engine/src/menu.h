@@ -35,13 +35,17 @@ typedef struct {
 	int hud_bar_fade;         // 0/1: health, magicka and stamina fade away when full, as Skyrim's (off: always shown)
 	int msaa;                 // 0/1: 2x MSAA - the Vita's own anti-aliasing (set as the graphics start: from the next start)
 	int upscaler;             // POST_UPSCALE_*: the world scaled up to the screen - Off (its pixels as blocks), Bilinear, or FSR 1.0 (EASU)
-	int motion_blur;          // 0/1: camera motion blur - the view smeared as you turn it
 	int dynres;               // 0/1: the dynamic resolution - the world drawn smaller while the GPU's behind (off: the size set)
 	int bind[12];             // the buttons each action is on (KEY_*; menu_bind_buttons): the Button mapping page
+	// Graphics (the user's Dec 19 ask: each a toggle): grass 0 off, 1 half, 2 full; the reaches 0 near, 1 as the detail
+	// setting has it, 2 far - the grass, the full trees (past it their distant ones), people, small things; smoke 0/1;
+	// the sun's rays 0 off, 1 soft, 2 full; textures 0 standard, 1 sharp near you (raised as memory allows)
+	int gfx_grass, gfx_grass_reach, gfx_trees, gfx_people, gfx_objects, gfx_smoke, gfx_sun_rays, gfx_textures;
+	int killmoves;            // 0/1: Skyrim's killmoves (its KillMove on: the last foe's death a paired animation, then it falls)
 } Settings;
 enum { PERF_ULTRA_LOW, PERF_LOW, PERF_MEDIUM, PERF_HIGH, PERF_LEVELS };
 enum { FPS_60, FPS_30, FPS_SMOOTH };
-enum { RES_424, RES_480, RES_640, RES_720, RES_544, RES_544_352, RES_640_352, RES_COUNT }; // (new sizes last: saved settings
+enum { RES_424, RES_480, RES_640, RES_720, RES_544, RES_544_352, RES_640_352, RES_960, RES_COUNT }; // (new sizes last: saved settings
 // keep their index) (the world drawn this big - 544 x 352 and 640 x 352 taller than 16:9, scaled to the screen's shape)
 enum { CONTROLS_SHOULDERS, CONTROLS_FACE };
 // The actions a button can be mapped to (Options: Button mapping) - the game reads them as the face-button layout's
@@ -98,6 +102,10 @@ int menu_take_use(void);
 void menu_open_sleep(void);
 void menu_open_load(void); // (the saves to load: the title's Continue)
 int menu_is_open(void);
+int menu_backdrop(void);
+int menu_showcase_spell(void); // (... the spell on that row, magic.h's index; -1 none - a shout, a power)
+int menu_showcase(void);        // (the Magic menu: the chosen spell's look, spellfx.h SHOW_*; 0 none)        // (0: the world behind the menu; 1: you alone on black - the pause menu; 2: black)
+float menu_portrait_turn(void); // (the pause menu's right stick: degrees you're turned)
 int menu_take_measure(void);        // (Options' Measure chosen: 1, once)
 int menu_take_livearea(void);       // (Options' "Use this view for the LiveArea" chosen: 1, once)
 void menu_set_msaa_running(int on); // (2x MSAA on as the graphics started)

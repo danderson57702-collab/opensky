@@ -84,4 +84,6 @@ void quests_claw_learned(void); // (Arvel in the web found: the Golden Claw's qu
 // The journal: per quest begun, its name, objective (or "Completed") and whether it's done
 int quests_journal(const char **names, const char **objectives, int *done, int max);
 
+int quests_is_main(const char *name); // (a main quest's: the journal's headings)
+
 #endif

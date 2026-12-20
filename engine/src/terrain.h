@@ -42,4 +42,11 @@ int terrain_rect_in_view(float x0, float z0, float x1, float z1);
 int terrain_cell_x(float x);
 int terrain_cell_y(float z);
 
+// The autotest "drawlist" (objects_dump_area, for tools/gxmtest): the rings drawn at full, mid and far detail and the
+// world's name; the loaded cells written as TERR records (bytes written, cells); the land's program
+#include <psp2/types.h>
+void terrain_dump_rings(int32_t rings[3], char *world, int world_size);
+unsigned terrain_dump_area(SceUID fd, int *cells);
+void terrain_export_program(void);
+
 #endif

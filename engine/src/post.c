@@ -101,20 +101,6 @@ static const char *COPY_FS =
 	"	return float4(tex2D(u_tex, uv).rgb, 1.0f);\n"
 	"}\n";
 
-// Camera motion blur (the option): the view's turn this frame smeared along its direction - 30 a second looks less
-// stepped as you look about; 7 taps along u_vec (the turn, in texture units), weighted to the middle
-#define MOTION_MIN 0.0015f // (a turn of less than this much of the screen a frame: no blur)
-static const char *MOTION_FS =
-	"uniform sampler2D u_tex;\n"
-	"uniform float2 u_vec;\n"
-	"float4 main(float2 uv : TEXCOORD0) {\n"
-	"	float3 c = tex2D(u_tex, uv).rgb * 0.22f;\n"
-	"	c += (tex2D(u_tex, uv + u_vec * 0.167f).rgb + tex2D(u_tex, uv - u_vec * 0.167f).rgb) * 0.17f;\n"
-	"	c += (tex2D(u_tex, uv + u_vec * 0.333f).rgb + tex2D(u_tex, uv - u_vec * 0.333f).rgb) * 0.13f;\n"
-	"	c += (tex2D(u_tex, uv + u_vec * 0.5f).rgb + tex2D(u_tex, uv - u_vec * 0.5f).rgb) * 0.09f;\n"
-	"	return float4(c, 1.0f);\n"
-	"}\n";
-
 // --- Targets ------------------------------------------------------------------------------
 
 typedef struct {
@@ -125,13 +111,9 @@ typedef struct {
 // The targets are made at the resolution setting's size (the most the world is drawn at); the
 // dynamic resolution draws into the lower-left part of them (cur_w x cur_h) and every pass reads
 // just that part - nothing made again as the size moves
-static Target scene, bloom_a, bloom_b, moved; // (moved: the scene after the motion blur)
+static Target scene, bloom_a, bloom_b;
 static GLuint bright_prog, blur_prog, compose_prog, copy_prog;
-static GLint motion_vec;
-static GLuint motion_prog;
 static int upscaler = POST_UPSCALE_BILINEAR;
-static int motion_on;
-static float motion_u, motion_v;
 static int want_w = POST_W, want_h = POST_H; // (the resolution setting: the most the world is drawn at)
 static int cur_w = POST_W, cur_h = POST_H;   // (this frame's: the dynamic resolution's, within it)
 static GLint bright_texel, bright_bloom, blur_dir;
@@ -165,24 +147,6 @@ static int make_target(Target *t, int w, int h) {
 
 static const char *const ATTRIBS[] = {"position", "texcoord"};
 
-// The motion blur's shader, compiled only when its option is first turned on. (FXAA and FSR 1.0 are gone, Nov 10: on the
-// Vita FXAA blurred the small picture and cost frames, and FSR's 12 taps over every pixel of the screen took 70 ms a frame)
-static void need_motion(void) {
-	static int tried;
-	if (tried || !ready)
-		return;
-	tried = 1;
-	const unsigned long long t0 = sceKernelGetProcessTimeWide();
-	motion_prog = shader_program("post motion", QUAD_VS, MOTION_FS, ATTRIBS, 2);
-	if (motion_prog) {
-		glUseProgram(motion_prog);
-		glUniform1i(glGetUniformLocation(motion_prog, "u_tex"), 0);
-		motion_vec = glGetUniformLocation(motion_prog, "u_vec");
-		glUseProgram(0);
-	}
-	game_log("post: motion blur %s in %u ms", motion_prog ? "ready" : "FAILED", (unsigned)((sceKernelGetProcessTimeWide() - t0) / 1000));
-}
-
 int post_init(void) {
 	bright_prog = shader_program("post bright", QUAD_VS, BRIGHT_FS, ATTRIBS, 2);
 	blur_prog = shader_program("post blur", QUAD_VS, BLUR_FS, ATTRIBS, 2);
@@ -211,16 +175,13 @@ int post_init(void) {
 	glUniform1i(glGetUniformLocation(copy_prog, "u_tex"), 0);
 	glUseProgram(0);
 	ready = 1;
-	if (motion_on) // (the option, as saved: compiled now, while it loads)
-		need_motion();
 	return 1;
 }
 
-// The targets at the resolution setting's size (made again when it changes); FXAA's and the
-// motion blur's only while their option is on (each a screen's worth of video memory)
+// The targets at the resolution setting's size (made again when it changes)
 static int size_targets(void) {
 	if (!scene.fbo || scene.w != want_w || scene.h != want_h) {
-		free_target(&scene), free_target(&bloom_a), free_target(&bloom_b), free_target(&moved);
+		free_target(&scene), free_target(&bloom_a), free_target(&bloom_b);
 		if (!make_target(&scene, want_w, want_h) || !make_target(&bloom_a, want_w / 4, want_h / 4) ||
 		    !make_target(&bloom_b, want_w / 4, want_h / 4)) {
 			sceClibPrintf("post: render targets failed, drawing straight to the screen\n");
@@ -231,10 +192,6 @@ static int size_targets(void) {
 		cur_filter = -1;
 		sceClibPrintf("post: %dx%d scene, %dx%d bloom\n", want_w, want_h, want_w / 4, want_h / 4);
 	}
-	if (motion_on && motion_prog && !moved.fbo && !make_target(&moved, want_w, want_h))
-		free_target(&moved);
-	else if (!motion_on && moved.fbo)
-		free_target(&moved);
 	return 1;
 }
 
@@ -274,20 +231,20 @@ void post_set_upscaler(int kind) {
 	upscaler = kind <= POST_UPSCALE_OFF ? POST_UPSCALE_OFF : POST_UPSCALE_BILINEAR;
 }
 
-void post_set_motion_blur(int on) {
-	motion_on = on;
-	if (on)
-		need_motion();
-}
+static int native; // (a test run's: drawn straight to the screen - Vita3K shows nothing drawn offscreen)
 
-void post_camera_motion(float u, float v) {
-	motion_u = u, motion_v = v;
+void post_force_native(int on) {
+	native = on;
 }
 
 void post_begin(void) {
+	if (native) {
+		active = 0;
+		return;
+	}
 	// (offscreen for bloom, or to draw the world smaller than the screen)
 	const int scaled = want_w != SCREEN_W || want_h != SCREEN_H || cur_w != SCREEN_W || cur_h != SCREEN_H;
-	active = ready && (enabled || scaled || (motion_on && motion_prog)) && size_targets();
+	active = ready && (enabled || scaled) && size_targets();
 	if (!active)
 		return;
 	glBindFramebuffer(GL_FRAMEBUFFER, scene.fbo);
@@ -321,14 +278,6 @@ void post_end(void) {
 	const float ru = (float)cur_w / scene.w, rv = (float)cur_h / scene.h; // (the drawn share of the targets)
 
 	GLuint src = scene.tex;
-	// The motion blur (the option): only while the view turns enough to see
-	if (motion_on && motion_prog && moved.fbo && (fabsf(motion_u) > MOTION_MIN || fabsf(motion_v) > MOTION_MIN)) {
-		glUseProgram(motion_prog);
-		glUniform2f(motion_vec, motion_u * ru, motion_v * rv);
-		glBindTexture(GL_TEXTURE_2D, src);
-		draw_quad(&moved, cur_w, cur_h, ru, rv);
-		src = moved.tex;
-	}
 
 	if (!enabled) { // (only drawn smaller: scaled up to the screen - plain (Off: its pixels as blocks) or bilinear)
 		glUseProgram(copy_prog);

@@ -19,5 +19,7 @@ int enchant_strike(int weapon);
 void enchant_worn_update(Vitals *v);
 // A weapon's look: the colour of its enchantment's element (0xRRGGBB), 0 if none
 unsigned enchant_color(int item);
+// A weapon's enchantment's element (its shader's particles on the blade: fire, frost, shock), ELEMENT_*; -1 none
+int enchant_element(int item);
 
 #endif

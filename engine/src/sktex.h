@@ -15,6 +15,12 @@ GLuint sktex_load_lod(const char *path, int max_dim);
 void *sktex_read(const char *path, long *size);
 GLuint sktex_upload(const void *data, long size, int max_dim, const char *path);
 
+// The same into a texture that exists (its levels replaced: a texture raised or lowered in place - objects.c's
+// residency); 1 when done
+int sktex_upload_into(GLuint tex, const void *data, long size, int max_dim, const char *path);
+// A file's top size, its far size (the header's spare word: the size loaded by default, 0 none) and whether it's DXT5
+int sktex_info(const void *data, long size, int *dim, int *far, int *dxt5);
+
 // 1x1 white texture, used when a pack file is missing.
 GLuint sktex_white(void);
 

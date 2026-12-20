@@ -56,6 +56,7 @@ void doors_log_near(const float pos[3], float radius); // (testing: each door ab
 // A model a script moves (objects model index; lit by tint): its prop number, -1; placed at
 // pos turned heading (radians, as the actors') and tilted pitch; gone
 int doors_prop(int model, const uint8_t tint[3]);
+void doors_prop_place_rolled(int prop, const float pos[3], float heading, float pitch, float roll); // (and rolled: a cart on a camber)
 void doors_prop_place(int prop, const float pos[3], float heading, float pitch);
 void doors_prop_remove(int prop);
 

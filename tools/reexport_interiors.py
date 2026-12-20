@@ -37,6 +37,7 @@ def main():
     if grown != counts:  # (a thing the pack's items.txt doesn't have: its numbers would point at nothing)
         sys.exit(f"these interiors need items the pack's items.txt lacks ({counts} -> {grown}) - run reexport.py")
     E.write_model_table(models, pack)
+    inside._write_locks(os.path.join(pack, "interiors"), index, bounds)  # (the doors' locks: every place's, written anew)
     inside.bake(pack)
     print("done", sorted(only), round(time.time() - t0), "s")
 

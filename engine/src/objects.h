@@ -16,6 +16,8 @@
 void objects_set_far_radius(int rings);
 // Where small things (clutter, plants, fences) and people dissolve out (metres; at most 45..58)
 void objects_set_near_fade(float start_m, float end_m);
+void objects_set_mid_reach(float m); // (the mid detail's - full trees' - reach: Graphics' Tree detail)
+void objects_set_smoke(int on);      // (chimney smoke drawn or not: Graphics')
 
 void objects_init(const char *pack_dir, const char *world);
 // Current time in seconds (drives fade-ins of newly built / re-detailed objects).
@@ -24,6 +26,12 @@ void objects_update(float x, float z);
 // Opaque and alpha-tested geometry; call after terrain (uses its current matrices).
 // Objects dissolve in/out by distance and between detail levels (dithered).
 void objects_draw(float cam_x, float cam_y, float cam_z);
+// The autotest "drawlist": at the next outdoor frame, everything loaded round you written for the native test program
+// (tools/gxmtest) to ux0:data/opensky_gxmtest/area_<n>.bin, with the game's programs beside it
+typedef struct {
+	float cam[3], yaw, pitch, fov_y, aspect, near_m, far_m, fog_end;
+} DumpView;
+void objects_dump_drawlist(const DumpView *view); // (the next frame's world batches and camera to ux0:data/opensky_drawlist.txt: tools/gxmtest)
 // Size of the render target being drawn to (the dither pattern follows its pixels).
 void objects_set_render_size(int w, int h);
 // Translucent water planes; call after everything opaque.
@@ -55,6 +63,7 @@ enum {
 	SPRITE_RUNE,   // Fire Rune's sigil (lies level)
 	SPRITE_BOLT,   // a lightning strip (2 frames; stretched along a bolt's segment)
 	SPRITE_ARCS,   // crackling arcs (2 x 2)
+	SPRITE_GLARE,  // the sun's glare (Skyrim's sky\\sunglare)
 	SPRITE_KINDS
 };
 typedef struct {
@@ -67,6 +76,15 @@ typedef struct {
 } ObjectsSprite;
 // Draws sprites facing a camera at yaw / pitch (degrees)
 void objects_draw_sprites(const ObjectsSprite *s, int n, float yaw_deg, float pitch_deg);
+// Effect triangles (fxmodel.c: Skyrim's magic models) with the sprites' program: begin, any
+// number of batches (over: blended over what's behind, else added), end
+typedef struct {
+	float x, y, z, u, v;
+	uint8_t r, g, b, a; // (doubled by the program: 128 is the texture as it is)
+} ObjectsFxVertex;
+void objects_fx_begin(void);
+void objects_fx_tris(const ObjectsFxVertex *v, int count, unsigned tex, int over);
+void objects_fx_end(void);
 
 // The vertex format objects are drawn with: position and UV quantized to 16 bits
 // (normalized) around a per-draw offset and scale, baked light in the colour.
@@ -101,12 +119,21 @@ typedef struct {
 	// Turned on the GPU about pos[0..2] (row-major 3x3; NULL: none): a moving prop (the opening's
 	// carts) keeps its vertices as they are instead of having them all turned again each frame
 	const float *rot;
+	// Its vertices and indices already in GPU buffers (0: copied from vertices/indices each draw): a door
+	// keeps its pose until it swings - Riften's doors copied each frame cost the main core ~2.8 ms
+	unsigned int vbo, ibo;
+	// Its own reach (0: the small objects'): dithered out over the last 30% of it, each pixel by its distance - the grass
+	float reach;
 } ObjectsDynamic;
 
 #define ALPHA_GLOW 2 // (a bound weapon's ghostly light)
 #define ALPHA_CUT(a) ((a) == 1 || (a) > ALPHA_GLOW)
 // Call after objects_draw (same frame and matrices).
+unsigned objects_buffer(unsigned buf, int indices, const void *data, int bytes); // (made or filled again; main thread)
+void objects_buffer_free(unsigned buf);
 void objects_draw_dynamic(const ObjectsDynamic *items, int count);
+// Measure (main.c): 0 all drawn; 1 the cut out (leaves, grass, fences) left out; 2 the distant blocks and trees (LOD)
+void objects_measure_skip(int what);
 // Whether characters can be posed on the GPU (its programs built)
 int objects_skinning(void);
 // Per frame since last asked: the world's and the characters' draws, triangles, bytes copied
@@ -162,5 +189,16 @@ void objects_world_changed(void);
 void objects_set_switch(int number, int on);
 uint32_t objects_switches(void);
 void objects_set_switches(uint32_t bits);
+
+void objects_set_lod_far(float metres); // (the distant detail drawn out to here: the fog's end)
+
+int objects_box_in_view(const float mn[3], const float mx[3]); // (this frame's view: what draws after the world)
+void objects_set_texture_budget(unsigned bytes);
+void objects_textures_lower_all(void); // (a place left: every raised texture back to its far size at once)
+unsigned objects_texture_raised(void); // (bytes of video memory the raised textures take over their far sizes) // (video memory for textures raised near you; 0: none)
+int objects_far_on(void); // (the far skyline drawn: outdoors, on the highest detail, memory not short)
+void objects_draw_far(float cam_x, float cam_z, float near_m); // (the far skyline: after the sky, its own projection)
+
+void objects_set_distance_allowed(int lod_on, int far_on); // (video memory short / the detail setting: distant cells and the far skyline)
 
 #endif

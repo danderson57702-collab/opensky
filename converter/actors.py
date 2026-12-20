@@ -279,8 +279,9 @@ class ActorBuilder:
         return best[1] if best else None
 
 
-def humanoid_npcs(load_order, facegen_names):
-    """(record, global id) of unique NPCs with a FaceGen head, winning overrides only."""
+def humanoid_npcs(load_order, facegen_names, allow=()):
+    """(record, global id) of unique NPCs with a FaceGen head, winning overrides only. allow: templated ones to take
+    too - the quests' unique actors with their own faces (the carriage drivers, Alftand's expedition: 43 of them)."""
     seen = {}
     for p in load_order.plugins:
         for rec in p.records_of_type("NPC_"):
@@ -289,7 +290,7 @@ def humanoid_npcs(load_order, facegen_names):
                 seen[g] = rec
     out = []
     for g, rec in seen.items():
-        if rec.sub("TPLT") or "corpse" in rec.editor_id().lower():
+        if (rec.sub("TPLT") and g not in allow) or "corpse" in rec.editor_id().lower():
             continue
         plugin = load_order.plugins[g >> 24].name.lower()
         if f"meshes\\actors\\character\\facegendata\\facegeom\\{plugin}\\{g & 0xFFFFFF:08x}.nif" in facegen_names:

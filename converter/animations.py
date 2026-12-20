@@ -20,7 +20,8 @@ character actually moves.
             killer (metres ahead and to the right) and which way it faces (radians from the
             killer's heading: pi face to face, 0 its back to you)
   PACK_DIR/anims/magic_nodes.txt: per skeleton ("male", "female", "first") the bind-pose
-            points spells leave the left and right hands from (x y z x y z, metres)
+            points spells leave the left and right hands from (x y z x y z, metres), then
+            where the art of a spell on the body sits (x y z: MagicEffectsNode), where it has one
   PACK_DIR/anims/root_motion.txt: for clips that move the whole character (getting into
             and out of bed), Skyrim's root motion (its behaviour data, animationdata\
             boundanims): per line "<set> <clip> <keys>" then keys "t x z yaw" (seconds;
@@ -190,6 +191,7 @@ KILLMOVE_CLIPS = {f"km_{n}_{w}": f"{stem}#{KM_KILLER if w == 'k' else KM_VICTIM}
                   for n, (_kind, stem) in KILLMOVES.items() for w in ("k", "v")}
 
 MAGIC_NODES = ("NPC L MagicNode [LMag]", "NPC R MagicNode [RMag]")
+BODY_MAGIC_NODE = "MagicEffectsNode"  # (a spell's art on the body hangs here: its models' AttachT)
 # First person: the arms seen in front of the camera, on Skyrim's first-person skeleton
 FIRST_PERSON_HKX = "meshes\\actors\\character\\_1stperson\\characterassets\\skeletonfirst.hkx"
 FIRST_PERSON_NIF = "meshes\\actors\\character\\_1stperson\\skeleton.nif"
@@ -283,6 +285,8 @@ def export(pack, mesh_archives, find):
             rest = Skeleton(NIF(find(mesh_archives, path))).world()
             if all(n in rest for n in MAGIC_NODES):
                 pts = [C @ rest[n][:3, 3] / UNITS_PER_METER for n in MAGIC_NODES]
+                if BODY_MAGIC_NODE in rest:  # (then where effects on the body sit: a cloak, a ward)
+                    pts.append(C @ rest[BODY_MAGIC_NODE][:3, 3] / UNITS_PER_METER)
                 f.write(name + " " + " ".join(f"{v:.4f}" for p in pts for v in p) + "\n")
 
 

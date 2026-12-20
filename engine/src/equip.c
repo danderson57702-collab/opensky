@@ -244,7 +244,7 @@ static int ensure_actor(Gear *g) {
 	if (g->actor < 0 && actors_player_items() >= MAX_PLAYER_GEAR && make_room(g)) // (full: again, with room)
 		g->actor = actors_player_add_gear(path, items_name(g->item), g->slots, g->kind == KIND_WEAPON);
 	if (g->actor >= 0 && g->kind == KIND_WEAPON) // (enchanted: it glows its element's colour)
-		actors_player_glow(g->actor, enchant_color(g->item));
+		actors_player_glow(g->actor, enchant_color(g->item), enchant_element(g->item));
 	return g->actor;
 }
 
@@ -263,7 +263,7 @@ static int ensure_left(Gear *g) {
 	if (g->left_actor < 0 && actors_player_items() >= MAX_PLAYER_GEAR && make_room(g))
 		g->left_actor = actors_player_add_gear(path, items_name(g->item), 0, 1);
 	if (g->left_actor >= 0)
-		actors_player_glow(g->left_actor, enchant_color(g->item));
+		actors_player_glow(g->left_actor, enchant_color(g->item), enchant_element(g->item));
 	return g->left_actor;
 }
 

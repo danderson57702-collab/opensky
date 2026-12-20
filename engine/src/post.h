@@ -17,11 +17,11 @@ void post_set_enabled(int on);
 enum { POST_UPSCALE_OFF, POST_UPSCALE_BILINEAR }; // (the Upscaler option: Off - the world's pixels scaled up as they are,
 // blocks; Bilinear - smoothed between them)
 void post_set_upscaler(int kind);
-void post_set_motion_blur(int on); // (the option: the view's turns smeared)
-void post_camera_motion(float u, float v); // (this frame's turn: how far across / up the screen, its share of it) // (the option: FXAA on the world as drawn, before it's scaled up)
 // The world's resolution (the menu: 480x272, 720x408, 864x480, 960x544 - the screen's own:
 // drawn straight to it unless post-processing is on); takes effect at the next post_begin
 void post_set_resolution(int w, int h);
+// A test run's (autotest "native"): no offscreen drawing - the world straight to the screen, as Vita3K can show it
+void post_force_native(int on);
 // The dynamic resolution: this frame's size, within the setting's (main.c chooses it by how the
 // Vita's GPU keeps up); the targets keep the setting's size, the world drawn into a part of them
 void post_set_dynamic_size(int w, int h);

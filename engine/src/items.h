@@ -40,6 +40,7 @@ typedef struct MagicEffect {
 	uint32_t flags;
 	float cost;       // its base cost (a potion's value)
 	int archetype, av, keywords;
+	unsigned glow; // the colour its enchant shader shows on a weapon (0xRRGGBB, 0: none - Skyrim's EFSH, converter items.py)
 } MagicEffect;
 typedef struct {
 	int mgef;

@@ -1,4 +1,5 @@
 #include "collision.h"
+#include "gamelog.h"
 
 #include <math.h>
 #include <stdlib.h>
@@ -6,7 +7,9 @@
 
 #include "terrain.h"
 
-#define BUCKET_M 4.0f
+#define BUCKET_M 4.0f // (the grid's cells: 4 m, halved down to 1 m where they'd hold too much - see collision_build)
+#define BUCKET_MIN_M 1.0f
+#define BUCKET_CROWDED 200 // (triangles a used cell holds on average: more, and the cells are halved)
 #define WALKABLE_NY 0.5f // surfaces up to ~60 degrees can be stood on (Skyrim is generous too)
 #define PLAYER_HEIGHT 1.8f // head clearance needed above the feet
 #define GRAVITY PLAYER_GRAVITY
@@ -25,6 +28,7 @@ struct CollisionRegion {
 	int count;
 	int *bucket_start; // nx * nz + 1
 	int *bucket_tris;
+	float bucket;      // its cells' size (m)
 };
 static CollisionRegion region; // the installed one
 // Moving collision (doors), replaced every time it changes
@@ -70,9 +74,9 @@ int collision_dynamic_count(void) {
 
 // --- Building -------------------------------------------------------------------------
 
-static int bucket_range(float lo, float hi, float origin, int n, int *b0, int *b1) {
-	*b0 = (int)floorf((lo - origin) / BUCKET_M);
-	*b1 = (int)floorf((hi - origin) / BUCKET_M);
+static int bucket_range(float lo, float hi, float origin, int n, float bucket, int *b0, int *b1) {
+	*b0 = (int)floorf((lo - origin) / bucket);
+	*b1 = (int)floorf((hi - origin) / bucket);
 	if (*b1 < 0 || *b0 >= n)
 		return 0;
 	if (*b0 < 0) *b0 = 0;
@@ -129,9 +133,10 @@ CollisionRegion *collision_build(float min_x, float min_z, float max_x, float ma
 		return NULL;
 #define region (*rp)
 	region.ox = min_x, region.oz = min_z;
-	region.nx = (int)ceilf((max_x - min_x) / BUCKET_M) + 1;
-	region.nz = (int)ceilf((max_z - min_z) / BUCKET_M) + 1;
-	const int nb = region.nx * region.nz;
+	region.bucket = BUCKET_M;
+	region.nx = (int)ceilf((max_x - min_x) / region.bucket) + 1;
+	region.nz = (int)ceilf((max_z - min_z) / region.bucket) + 1;
+	int nb = region.nx * region.nz;
 
 	// Keep only real triangles: Skyrim meshes contain zero-area ones, which have no
 	// surface (and make the closest-point math divide 0 by 0)
@@ -161,7 +166,10 @@ CollisionRegion *collision_build(float min_x, float min_z, float max_x, float ma
 	}
 	region.count = kept;
 
-	// Bucket membership (triangle AABB grown by the player radius), CSR layout in two passes
+	// Bucket membership (triangle AABB grown by the player radius), CSR layout in two passes. The cells halved (4, 2, 1 m)
+	// while a used one holds over BUCKET_CROWDED on average: a house's floors, furniture and clutter in a few 4 m cells -
+	// Bryling's House, 30 thousand triangles, 1300 a cell: 30 thousand tested a frame, the camera and walking 8-11 ms
+	// each on the Vita (the user's 13 fps, Dec 19)
 	region.bucket_start = calloc(nb + 1, sizeof(int));
 	int *fill = NULL;
 	if (!region.bucket_start) {
@@ -170,6 +178,25 @@ CollisionRegion *collision_build(float min_x, float min_z, float max_x, float ma
 		return NULL;
 	}
 	for (int pass = 0; pass < 2; pass++) {
+		if (pass == 1 && region.bucket > BUCKET_MIN_M) { // (counted: crowded? halved and counted again)
+			int used = 0;
+			for (int b = 0; b < nb; b++)
+				used += region.bucket_start[b + 1] > 0;
+			long entries = 0;
+			for (int b = 0; b < nb; b++)
+				entries += region.bucket_start[b + 1];
+			const int nx2 = (int)ceilf((max_x - min_x) / (region.bucket * 0.5f)) + 1;
+			const int nz2 = (int)ceilf((max_z - min_z) / (region.bucket * 0.5f)) + 1;
+			int *more = used && entries / used > BUCKET_CROWDED && (long)nx2 * nz2 <= 250000 ? calloc((size_t)nx2 * nz2 + 1, sizeof(int))
+			                                                                                   : NULL;
+			if (more) {
+				free(region.bucket_start);
+				region.bucket_start = more;
+				region.bucket *= 0.5f, region.nx = nx2, region.nz = nz2, nb = nx2 * nz2;
+				pass = -1; // (counted again at this size)
+				continue;
+			}
+		}
 		if (pass == 1) {
 			for (int b = 0; b < nb; b++)
 				region.bucket_start[b + 1] += region.bucket_start[b];
@@ -187,8 +214,8 @@ CollisionRegion *collision_build(float min_x, float min_z, float max_x, float ma
 			float minx = fminf(v[0], fminf(v[3], v[6])) - PLAYER_RADIUS, maxx = fmaxf(v[0], fmaxf(v[3], v[6])) + PLAYER_RADIUS;
 			float minz = fminf(v[2], fminf(v[5], v[8])) - PLAYER_RADIUS, maxz = fmaxf(v[2], fmaxf(v[5], v[8])) + PLAYER_RADIUS;
 			int bx0, bx1, bz0, bz1;
-			if (!bucket_range(minx, maxx, region.ox, region.nx, &bx0, &bx1) ||
-			    !bucket_range(minz, maxz, region.oz, region.nz, &bz0, &bz1))
+			if (!bucket_range(minx, maxx, region.ox, region.nx, region.bucket, &bx0, &bx1) ||
+			    !bucket_range(minz, maxz, region.oz, region.nz, region.bucket, &bz0, &bz1))
 				continue;
 			for (int bz = bz0; bz <= bz1; bz++)
 				for (int bx = bx0; bx <= bx1; bx++) {
@@ -211,7 +238,7 @@ CollisionRegion *collision_build(float min_x, float min_z, float max_x, float ma
 // Calls fn for every triangle bucketed at (x, z) in every collision cell covering it.
 #define FOR_EACH_TRI_AT(x, z, ...)                                                                \
 	if (region.valid) {                                                                           \
-		int bx_ = (int)floorf(((x) - region.ox) / BUCKET_M), bz_ = (int)floorf(((z) - region.oz) / BUCKET_M); \
+		int bx_ = (int)floorf(((x) - region.ox) / region.bucket), bz_ = (int)floorf(((z) - region.oz) / region.bucket); \
 		if (bx_ >= 0 && bz_ >= 0 && bx_ < region.nx && bz_ < region.nz) {                         \
 			int b_ = bz_ * region.nx + bx_;                                                         \
 			for (int k_ = region.bucket_start[b_]; k_ < region.bucket_start[b_ + 1]; k_++) {         \
@@ -412,12 +439,14 @@ static float segment_triangle(const float *a, const float *d, const float *v) {
 float collision_ray(const float a[3], const float b[3]) {
 	float d[3] = {b[0] - a[0], b[1] - a[1], b[2] - a[2]}, best = 1.0f;
 	float len = sqrtf(d[0] * d[0] + d[2] * d[2]);
-	int steps = (int)(len / (BUCKET_M * 0.5f)) + 2;
+	int steps = (int)(len / ((region.valid ? region.bucket : BUCKET_M) * 0.5f)) + 2;
 	int last_bucket = -1;
 	for (int i = 0; i <= steps; i++) { // the buckets the segment crosses
 		float f = (float)i / steps, x = a[0] + d[0] * f, z = a[2] + d[2] * f;
-		int bx = (int)floorf((x - region.ox) / BUCKET_M), bz = (int)floorf((z - region.oz) / BUCKET_M);
-		if (!region.valid || bx < 0 || bz < 0 || bx >= region.nx || bz >= region.nz || bz * region.nx + bx == last_bucket)
+		if (!region.valid)
+			break;
+		int bx = (int)floorf((x - region.ox) / region.bucket), bz = (int)floorf((z - region.oz) / region.bucket);
+		if (bx < 0 || bz < 0 || bx >= region.nx || bz >= region.nz || bz * region.nx + bx == last_bucket)
 			continue;
 		last_bucket = bz * region.nx + bx;
 		const int saved = dyn_count; // (moving triangles: tested once, below)

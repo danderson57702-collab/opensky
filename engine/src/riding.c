@@ -29,7 +29,9 @@ static float start_pos[3], start_heading;
 static int owned, mounted, place, beast = -1, beast_kind = -1;
 static float pos[3], heading; // (where it is; heading in radians, the actors' convention)
 static float gait_t;
+static float saddle_m; // (horses.txt's S: the horse's SaddleBone over its feet - where the rider's clips hang the body)
 static int reopen_actor = -1, offering;
+static int stolen_now; // (just taken from the stables without paying: a crime, if seen)
 
 void riding_init(const char *pack_dir) {
 	char path[256];
@@ -48,8 +50,11 @@ void riding_init(const char *pack_dir) {
 		snprintf(seller, sizeof(seller), "%s", s);
 		have_data = 1;
 	}
+	const char *sl = strstr(buf, "\nS|");
+	if (sl && sscanf(sl + 3, "%f", &saddle_m) != 1)
+		saddle_m = 0.0f;
 	free(buf);
-	game_log("riding: %s", have_data ? "a horse at the stables" : "no horses");
+	game_log("riding: %s, the saddle %.2f m up", have_data ? "a horse at the stables" : "no horses", saddle_m);
 }
 
 static void unspawn(void) {
@@ -120,18 +125,22 @@ int riding_take_reopen(void) {
 // --- Riding ---------------------------------------------------------------------------------
 
 int riding_aim(const float eye[3], const float dir[3], float *along, const char **label) {
-	if (!owned || mounted || beast < 0)
+	if ((!owned && !have_data) || mounted || beast < 0)
 		return 0;
 	const float body[3] = {pos[0], pos[1] + 1.3f, pos[2]};
 	if (!aim_hits(eye, dir, body, 1.2f, REACH_M, along))
 		return 0;
-	*label = "Ride Horse";
+	*label = owned ? "Ride Horse" : "Steal Horse"; // (the stables' horse, not yet paid for: Skyrim lets you take it - a crime)
 	return 1;
 }
 
 int riding_mount(float feet[3], float *yaw_deg) {
-	if (!owned || mounted)
+	if ((!owned && (!have_data || beast < 0)) || mounted)
 		return 0;
+	if (!owned) { // (stolen: yours from now on - its seller's loss, a bounty if anyone saw)
+		owned = 1, stolen_now = 1, offering = 0, place = start_place;
+		game_log("riding: the stables' horse stolen");
+	}
 	mounted = 1;
 	memcpy(feet, pos, sizeof(pos));
 	*yaw_deg = -heading * 180.0f / (float)M_PI; // (the view along its head)
@@ -154,9 +163,19 @@ static const char *gait(float speed, const char *const names[4]) {
 	return speed < 0.2f ? names[0] : speed < RUN_FROM_MS ? names[1] : speed < SPRINT_FROM_MS ? names[2] : names[3];
 }
 
+int riding_take_stolen(void) {
+	const int s = stolen_now;
+	stolen_now = 0;
+	return s;
+}
+
 void riding_update(float dt, const float feet[3], float body_heading_deg, float speed, int now_place) {
-	if (!owned)
-		return;
+	if (!owned) { // (not yours: the stables' own horse in its place, there to buy - or to take)
+		if (!have_data)
+			return;
+		place = start_place, heading = start_heading;
+		memcpy(pos, start_pos, sizeof(pos));
+	}
 	if (mounted) { // (under you: where you are, facing as your body does)
 		memcpy(pos, feet, sizeof(pos));
 		heading = -body_heading_deg * (float)M_PI / 180.0f, place = now_place; // (actors_player_heading_deg's: the view's way)
@@ -205,4 +224,8 @@ void riding_load(const float in[6]) {
 	owned = in[0] > 0.5f, place = (int)in[1], pos[0] = in[2], pos[1] = in[3], pos[2] = in[4], heading = in[5];
 	mounted = 0, offering = 0, reopen_actor = -1;
 	actors_player_mount(NULL, 0.0f);
+}
+
+float riding_saddle_m(void) {
+	return riding_mounted() ? saddle_m : 0.0f;
 }

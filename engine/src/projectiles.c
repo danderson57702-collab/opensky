@@ -11,6 +11,7 @@
 #include "sfx.h"
 #include "skills.h"
 #include "spellfx.h"
+#include "fxmodel.h"
 #include "aim.h"
 #include "items.h"
 #include "people.h"
@@ -49,6 +50,8 @@ typedef struct {
 	int poison;                 // a poisoned arrow: its poison's item + 1 (0 none), on what it strikes
 	int bow;                    // the player's: the bow it came from (its enchantment), -1
 	int stagger;                // a dual-cast bolt with Impact: what it strikes staggers
+	int art_fx, art_expl;       // a spell's: Skyrim's look of it in flight (fxmodel handle), its burst's effect (-1)
+	float art_scale;            // ... drawn this much larger (a dual cast's)
 } Arrow;
 
 static Arrow arrows[MAX_ARROWS];
@@ -56,6 +59,9 @@ static Arrow arrows[MAX_ARROWS];
 static void burst(const Arrow *a, const float at[3]);
 
 void projectiles_clear(void) {
+	for (int i = 0; i < MAX_ARROWS; i++)
+		if (arrows[i].art_fx)
+			fxm_kill(arrows[i].art_fx);
 	memset(arrows, 0, sizeof(arrows));
 }
 
@@ -73,7 +79,7 @@ int projectiles_fire(const float pos[3], const float dir[3], float speed, float 
 	Arrow *a = &arrows[slot];
 	memset(a, 0, sizeof(*a));
 	a->used = 1, a->model = model, a->from_player = from_player, a->hits_player = hits_player;
-	a->gravity = gravity, a->damage = damage, a->item = item, a->bow = -1;
+	a->gravity = gravity, a->damage = damage, a->item = item, a->bow = -1, a->art_expl = -1, a->art_scale = 1.0f;
 	for (int k = 0; k < 3; k++)
 		a->pos[k] = pos[k], a->vel[k] = dir[k] * speed;
 	return slot;
@@ -206,7 +212,37 @@ float projectiles_update(float dt, const float feet[3]) {
 		}
 		memcpy(a->pos, to, sizeof(to));
 	}
+	for (int i = 0; i < MAX_ARROWS; i++) { // (a spell's look: along its flight; spent, it fades)
+		Arrow *a = &arrows[i];
+		if (!a->art_fx)
+			continue;
+		if (!a->used || a->stuck) {
+			fxm_stop(a->art_fx);
+			a->art_fx = 0;
+			continue;
+		}
+		float an[12];
+		fxm_anchor_dir(an, a->pos, a->vel, a->art_scale);
+		fxm_move(a->art_fx, an);
+	}
 	return to_player;
+}
+
+void projectiles_set_art_scale(int shot, float scale) {
+	if (shot >= 0 && shot < MAX_ARROWS && arrows[shot].used)
+		arrows[shot].art_scale = scale;
+}
+
+void projectiles_set_art(int shot, int flight, int expl) {
+	if (shot < 0 || shot >= MAX_ARROWS || !arrows[shot].used)
+		return;
+	Arrow *a = &arrows[shot];
+	a->art_expl = expl;
+	if (flight >= 0) {
+		float an[12];
+		fxm_anchor_dir(an, a->pos, a->vel, a->art_scale);
+		a->art_fx = fxm_play(flight, NULL, an, 1.0f, 0);
+	}
 }
 
 int projectiles_fire_bolt(const float pos[3], const float dir[3], float speed, int element, float damage, float area) {
@@ -218,6 +254,11 @@ int projectiles_fire_bolt(const float pos[3], const float dir[3], float speed, i
 int projectiles_fire_hostile_bolt(const float pos[3], const float dir[3], float speed, int element, float damage, float area) {
 	const int shot = projectiles_fire(pos, dir, speed, 0.0f, BOLT_MODEL, damage, 0, 1, -1);
 	arrows[shot].element = element, arrows[shot].area = area;
+	// (a mage's: its element's novice bolt as Skyrim draws it - Firebolt, Ice Spike, a Fireball's burst)
+	const FxmSpellArt *art = fxm_spell_art(element == ELEMENT_FIRE ? (area > 0.0f ? "Fireball" : "Firebolt")
+	                                       : element == ELEMENT_FROST ? "IceSpike" : "LightningBolt");
+	if (art)
+		projectiles_set_art(shot, art->proj, art->expl);
 	return shot;
 }
 
@@ -232,7 +273,14 @@ static void burst(const Arrow *a, const float at[3]) {
 	creatures_area(at, a->area, a->damage);
 	creatures_set_spell_element(-1);
 	people_area(at, a->area, a->damage);
-	spellfx_burst(at, a->element, a->area);
+	if (a->art_expl >= 0) { // (the spell's own: a Fireball's)
+		float an[12];
+		const float up[3] = {0.0f, 1.0f, 0.0f};
+		fxm_anchor_dir(an, at, up, a->art_scale);
+		fxm_play(a->art_expl, NULL, an, 1.0f, 0);
+	} else {
+		spellfx_burst(at, a->element, a->area);
+	}
 	if (a->element == ELEMENT_FIRE)
 		traps_fire_at(at, a->area);
 	sfx_play_at(a->element == ELEMENT_FIRE ? "mag_rune_impact" : a->element == ELEMENT_FROST ? "mag_frost_hit" : "mag_shock_hit",
@@ -248,8 +296,8 @@ int projectiles_sprites(ObjectsSprite *out, int max) {
 	int n = 0;
 	for (int i = 0; i < MAX_ARROWS && n + 2 <= max; i++) {
 		const Arrow *a = &arrows[i];
-		if (!a->used || a->stuck || (a->model != BOLT_MODEL && a->model != SPIT_MODEL))
-			continue;
+		if (!a->used || a->stuck || (a->model != BOLT_MODEL && a->model != SPIT_MODEL) || a->art_fx)
+			continue; // (one with Skyrim's look of it: fxmodel draws that)
 		if (a->model == SPIT_MODEL) { // a spit: a pale green glob in a sickly glow
 			ObjectsSprite *g = &out[n++];
 			memset(g, 0, sizeof(*g));

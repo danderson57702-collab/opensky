@@ -1,4 +1,6 @@
 #include "crime.h"
+
+#define HORSE_THEFT_GOLD 100 // (Skyrim.esm's iCrimeGoldStealHorse)
 #include "services.h"
 #include "perks.h"
 
@@ -271,6 +273,7 @@ int crime_commit(int crime, int value, const float at[3], int victim_hold) {
 		break;
 	}
 	case CRIME_PICKPOCKET: add_bounty(hold, h->pickpocket, T_MESG_00106BD6_FULL0); break;
+	case CRIME_HORSE: add_bounty(hold, HORSE_THEFT_GOLD, "Horse theft"); break;
 	case CRIME_TRESPASS: add_bounty(hold, h->trespass, "Trespassing"); break;
 	case CRIME_ASSAULT: add_bounty(hold, h->assault, "Assault"); break;
 	case CRIME_MURDER: add_bounty(hold, h->murder, "Murder"); break;
@@ -490,7 +493,8 @@ void crime_load(const int32_t bounty[CRIME_HOLDS], const uint8_t hostile[CRIME_H
 	for (int i = 0; i < hold_count; i++)
 		holds[i].bounty = bounty[i], holds[i].hostile = hostile[i];
 	jailed = jailed_hold >= 0 && jailed_hold < hold_count ? jailed_hold : -1;
-	arrest_guard = -1;
+	arrest_guard = -1, arrest_hold = -1, arrest_n = 0, arrest_asking = 0; // (no stop in hand from after the save -
+	creatures_calm_arrests();                                             //  a tester was arrested again on loading)
 }
 
 // Your race against a greeting's (its groups each want one of theirs: "+argonianrace", or not

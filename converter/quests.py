@@ -24,6 +24,7 @@ items they hand over (the Dragonstone, the rewards' leveled lists).
          unnamed ones a package names: "#" and its form id (hex)
     W  route  x  y  z               the cart's road into Helgen, a point every few metres
     O  name  model index            a model it moves (objects/models.txt: the cart)
+    M  name  -  -                   a main quest's name (its record's type: the journal's headings)
 """
 import os
 import re
@@ -262,6 +263,7 @@ def export(lo, pack, talk, items, models=None):
             if entry and entry[0] == "I":
                 lines.append(f"I\t{flst.editor_id().lower()}{n}\tI\t{entry[1]}")
                 n += 1
+    lines += _main_quests(lo, talk)
     lines += _trees(lo, talk, by_eid, missing)
     lines += _scenes(lo, talk, by_eid, missing)
     lines += _opening(lo, pack, talk, models, missing)
@@ -527,6 +529,26 @@ def _npc_voice(lo, talk, npc, depth=0):
             return v
     vt = npc.sub("VTCK")
     return talk.voice_types.get(lo.global_id(npc.plugin, _u32(vt))) if vt else None
+
+
+MAIN_PRIORITY = 80  # (the main line's records run 80-85; the few others typed main - creatures' talk, a festival - 0-60)
+QUST_TYPE_MAIN = 1  # (QUST DNAM: flags u16, priority u8, form version u8, unknown u32, type u32)
+
+
+def _main_quests(lo, talk):
+    """M lines: the names of Skyrim's main quests (by their records' type), for the journal's
+    Main / Side headings - no list of ours"""
+    out, seen = [], set()
+    for p in lo.plugins:
+        for q in p.records_of_type("QUST"):
+            d, full = q.sub("DNAM"), q.sub("FULL")
+            if not d or len(d) < 12 or struct.unpack_from("<I", d, 8)[0] != QUST_TYPE_MAIN or d[2] < MAIN_PRIORITY or not full or len(full) != 4:
+                continue
+            name = talk.strings.get(q.plugin, _u32(full), "strings")
+            if name and name not in seen:
+                seen.add(name)
+                out.append(f"M\t{name}\t-\t-")
+    return out
 
 
 def _npc_name(lo, talk, npc, depth=0):

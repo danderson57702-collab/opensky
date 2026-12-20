@@ -309,6 +309,7 @@ void items_init(const char *pack_dir) {
 			m->keywords = atoi(field(&p));
 			snprintf(m->name, sizeof(m->name), "%s", field(&p));
 			m->desc = strdup(field(&p));
+			m->glow = (unsigned)strtoul(field(&p), NULL, 16);
 		} else if (kind[0] == 'G' && idx >= 0 && idx < nl) { // (a list's chance from a global)
 			snprintf(lists[idx].global, sizeof(lists[idx].global), "%s", field(&p));
 		} else if (kind[0] == 'L' && idx >= 0 && idx < nl) {

@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "aim.h"
+#include "gamelog.h"
 
 #define MAX_FURNITURE 256
 #define MAX_MARKERS 4
@@ -179,4 +180,11 @@ int furniture_seat(int index, float x, float z, float pos[3], float *heading, co
 		*in = "chair_right_in", *out = "chair_right_out";
 	*idle = "chair_idle";
 	return 1;
+}
+
+void furniture_list(void) { // (a test's "lootlist": the beds and bedrolls here, where)
+	for (int i = 0; i < furniture_count; i++)
+		if (furniture[i].kind == FURN_BED || furniture[i].kind == FURN_BEDROLL)
+			game_log("lootlist: %s at %.1f %.1f %.1f", furniture[i].kind == FURN_BED ? "bed" : "bedroll", furniture[i].centre[0],
+			         furniture[i].centre[1], furniture[i].centre[2]);
 }

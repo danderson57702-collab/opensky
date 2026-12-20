@@ -1,4 +1,5 @@
 #include "actors.h"
+#include "mainthread.h"
 #include "stream.h"
 #include "skinvert.h"
 #include "gamelog.h"
@@ -99,6 +100,7 @@ enum { SLEEP_BED_LEFT, SLEEP_BED_RIGHT, SLEEP_BEDROLL };
 enum { BED_NONE, BED_IN, BED_OUT };
 #define WOKEN_AWAKE_S 25.0f     // woken up: up this long before going back to bed
 #define NEAREST_WALKABLE_M 2.5f
+#define OFF_NAV_DROP_M 4.0f // (off the navmesh, land further below than this isn't their floor)
 #define FLOOR_DY_M 1.2f          // spots are looked up on their own floor (not a loft above or below)
 #define BED_CLEAR_HEIGHT_M 1.1f  // a side of the bed is free if nothing blocks at this height // a spot off the navmesh (a bed): walk to the nearest point this close
 // Bone order written by converter/npcs.py (BONES)
@@ -153,6 +155,8 @@ typedef struct {
 	MouthMorph *mouth; // talking: vertices of the face that move with the mouth (by vertex)
 	int nmouth;
 	int gear_tag;      // a weapon's: GEAR_HAND (drawn), GEAR_SHEATHED, GEAR_SCABBARD; 0 otherwise
+	uint8_t high_bones; // (blends toward a bone past GPU_BONES: see gpu_upload_vertices)
+	uint8_t cpu_pose;   // (the first-person arms' such batches: posed on the CPU, exactly)
 	GLuint vbo, ibo;   // posed on the GPU: its vertices and indices there (made when first drawn, freed
 	                   // when it's been out of sight a while: GPU_BUFFERS_IDLE)
 	int is_hair;
@@ -202,6 +206,7 @@ typedef struct {
 	float bed_x, bed_z, bed_h; // where (and facing) the clip started
 	int bed_clip;     // SLEEP_*: which side of the bed they get in and out (chosen per bed)
 	float walk;       // 0 standing .. 1 walking (animation blend)
+	uint8_t swim;     // in water deeper than SWIM_DEPTH: at the surface, the swim clips (a follower after you across a river)
 	float phase;      // walk cycle 0..1
 	float t;          // seconds, for idle motion
 	float look, look_target, look_timer; // head turn (rad)
@@ -236,6 +241,10 @@ typedef struct {
 		int weapon;      // a weapon (gear): drawn or sheathed
 		int tint;        // poisoned (a weapon): a sickly green sheen
 		unsigned glow;   // enchanted (a weapon): its element's colour, pulsing on the blade (0xRRGGBB, 0 none)
+		int glow_element; // (its enchantment's element - its shader's particles on the blade: ELEMENT_*, -1 none)
+		int tip_hand;    // (the blade: the hand holding it in hand, B_LHAND / B_RHAND; -1 not found yet / none)
+		int tip_bone;    // (... the bone it hangs on - the hand's weapon node: its far end's heaviest)
+		float tip[3], hilt[3]; // (... its ends, bind pose (model space): its vertices farthest from and nearest that hand)
 		uint32_t hidden_by; // (one of the character's own parts - chargen.c: hidden while these slots are covered)
 		int part;        // (... one of them: worn for good, never shown in the wardrobe)
 	} items[MAX_ITEMS]; // the player's wardrobe
@@ -257,6 +266,7 @@ typedef struct {
 	int headonly; // (a head cut off, laid in a crate: all of the body drawn into the neck but the head)
 	int script_walk, script_follow, script_run; // walking to script_to; following the player; running
 	float script_to[3], script_t, script_repath;
+	float no_way_log_s; int no_way_quiet; // (the "no way to" line: once in 10 s an actor - Lydia's re-plans filled the log)
 	char script_clip[24];  // standing in this clip ("": idle)
 	int script_once;       // ... played once, held at its end (kneeling at the block)
 	char script_next[24];  // ... then this, looping (thrown back, then cowering)
@@ -268,7 +278,12 @@ typedef struct {
 	int torch_at_frame;
 	float magic_w[2];    // 0 .. 1: the left / right arm casting (a readied spell)
 	float palm_at[2][3]; // where spells leave the left / right hand, world, when last skinned
+	float blade_at[2][2][3]; // an enchanted blade drawn in the left / right hand: its hilt, its tip, world, when last skinned
+	unsigned blade_glow[2];  // (... its glow: 0 none drawn there)
+	int blade_element[2], blade_frame;
 	int palm_frame;
+	float body_at[3]; // where a spell's art on the body hangs (body_node, posed), world, when last skinned
+	int body_frame;
 } Actor;
 
 static Actor actors[MAX_ACTORS];
@@ -293,6 +308,9 @@ static float exit_door[3];     // its door to Tamriel, from the inside
 // pose, model space; anims/magic_nodes.txt)
 static float magic_node[3][2][3];
 static int magic_node_ok[3];
+// ... and where a spell's art on the body hangs (MagicEffectsNode, off the spine: a cloak, a ward, Oakflesh)
+static float body_node[3][3];
+static int body_node_ok[3];
 // Getting into and out of bed: Skyrim's root motion for those clips (anims/root_motion.txt):
 // per clip set (male, female) and clip (in: left, right, bedroll; then out)
 #define ROOT_KEYS 24
@@ -362,6 +380,10 @@ static void take(Cur *c, void *dst, size_t n) {
 		memcpy(dst, c->p, n);
 	c->p += n;
 }
+
+static void mark_high_bones(ABatch *bt);
+static int blends_high(const SrcVertex *s);
+static void gpu_upload_vertices(const ABatch *bt);
 
 static void quantize_uvs(ABatch *b) {
 	float lo[2] = {INFINITY, INFINITY}, hi[2] = {-INFINITY, -INFINITY};
@@ -470,6 +492,8 @@ static int read_batches(Cur *cp, Actor *a, uint32_t n, int item) {
 		if (!c.ok)
 			return 0;
 		quantize_uvs(b);
+		mark_high_bones(b);
+		b->cpu_pose = b->high_bones && a == &player1st;
 		b->tex = objects_texture(tex);
 		a->nbatches++;
 	}
@@ -601,6 +625,40 @@ bad:
 	return 0;
 }
 
+// An enchanted weapon's blade: the hand its in-hand part is held in (the nearer to its vertices) and its far
+// end there (the vertex farthest from that hand), bind pose - its shader's particles run along it (spellfx_blade)
+static void find_tip(Actor *a, int item) {
+	a->items[item].tip_hand = -1;
+	if (a->nbones <= B_RHAND)
+		return;
+	static const int hands[2] = {B_LHAND, B_RHAND};
+	float nearest[2] = {1e9f, 1e9f}, far[2] = {-1.0f, -1.0f}, tip[2][3], hilt[2][3];
+	int tip_bone[2] = {0, 0};
+	for (int b = 0; b < a->nbatches; b++) {
+		const ABatch *bt = &a->batches[b];
+		if (bt->part != item + 1 || bt->gear_tag != GEAR_HAND)
+			continue;
+		for (int v = 0; v < bt->vcount; v++)
+			for (int h = 0; h < 2; h++) {
+				const float *p = bt->src[v].pos, *j = a->joint[hands[h]];
+				const float d = (p[0] - j[0]) * (p[0] - j[0]) + (p[1] - j[1]) * (p[1] - j[1]) + (p[2] - j[2]) * (p[2] - j[2]);
+				if (d < nearest[h])
+					nearest[h] = d, memcpy(hilt[h], p, sizeof(hilt[h]));
+				if (d > far[h]) {
+					const SrcVertex *o = &bt->src[v];
+					const int w2 = 255 - o->w[0] - o->w[1];
+					far[h] = d, memcpy(tip[h], p, sizeof(tip[h]));
+					tip_bone[h] = o->w[0] >= o->w[1] && o->w[0] >= w2 ? o->bone[0] : o->w[1] >= w2 ? o->bone[1] : o->bone2;
+				}
+			}
+	}
+	if (far[0] < 0.0f)
+		return;
+	const int h = nearest[1] <= nearest[0];
+	a->items[item].tip_hand = hands[h], a->items[item].tip_bone = tip_bone[h] < a->nbones ? tip_bone[h] : hands[h];
+	memcpy(a->items[item].tip, tip[h], sizeof(tip[h])), memcpy(a->items[item].hilt, hilt[h], sizeof(hilt[h]));
+}
+
 // The player's torch: the item named so, and its flame end (the vertex farthest from the
 // hand holding it)
 static void find_torch(Actor *a) {
@@ -628,12 +686,21 @@ static void find_torch(Actor *a) {
 
 
 // A batch's GPU buffers given back
+static void free_gpu_buffers_on_main(void *p) {
+	free_gpu_buffers(p);
+}
+
 static void free_gpu_buffers(ABatch *b) {
+	if ((b->vbo || b->ibo) && !mainthread_is()) { // (the world's turn on the second core: the GPU's work is the main thread's)
+		mainthread_call(free_gpu_buffers_on_main, b);
+		return;
+	}
 	if (b->vbo)
 		glDeleteBuffers(1, &b->vbo);
 	if (b->ibo)
 		glDeleteBuffers(1, &b->ibo);
 	b->vbo = b->ibo = 0;
+
 }
 
 static void free_batch(ABatch *b) {
@@ -698,15 +765,19 @@ void actors_init(const char *pack_dir) {
 			text[nodes_size] = 0;
 			for (char *line = strtok(text, "\n"); line; line = strtok(NULL, "\n")) {
 				char name[16];
-				float *m = NULL, v[6];
-				if (sscanf(line, "%15s %f %f %f %f %f %f", name, &v[0], &v[1], &v[2], &v[3], &v[4], &v[5]) != 7)
+				float *m = NULL, v[9];
+				const int got = sscanf(line, "%15s %f %f %f %f %f %f %f %f %f", name, &v[0], &v[1], &v[2], &v[3], &v[4], &v[5],
+				                       &v[6], &v[7], &v[8]);
+				if (got != 7 && got != 10)
 					continue;
 				int set = !strcmp(name, "male") ? 0 : !strcmp(name, "female") ? 1 : !strcmp(name, "first") ? CLIPS_FIRST : -1;
 				if (set < 0)
 					continue;
 				m = &magic_node[set][0][0];
-				memcpy(m, v, sizeof(v));
+				memcpy(m, v, 6 * sizeof(float));
 				magic_node_ok[set] = 1;
+				if (got == 10)
+					memcpy(body_node[set], &v[6], sizeof(body_node[set])), body_node_ok[set] = 1;
 			}
 			free(text);
 		} else {
@@ -1092,15 +1163,24 @@ static void walk_along(Actor *a, float dt) {
 	}
 	float h;
 	const float y_was = a->y;
-	if (navmesh_track(&a->nav, a->x, a->z, &h))
+	if (navmesh_track(&a->nav, a->x, a->y, a->z, &h))
 		a->y = h;
 	else if (navmesh_locate_level(a->x, a->y, a->z, FLOOR_DY_M, &a->nav, &h))
 		a->y = h; // (lost the track, on stairs say: the floor under them again, not a float)
-	else if (cur_interior < 0 && terrain_height_at(a->x, a->z, &h)) // (off the navmesh outdoors: on the ground -
-		a->y += (h - a->y) * fminf(1.0f, dt * 8.0f);                //  a follower walked "straight" at its own height
-		                                                             //  floated over Solitude's slope as you went down)
+	else if (cur_interior < 0 && terrain_height_at(a->x, a->z, &h) && h > a->y - OFF_NAV_DROP_M) // (off the navmesh
+		a->y += (h - a->y) * fminf(1.0f, dt * 8.0f); // outdoors: on the ground - a follower walked "straight" at its own
+		// height floated over Solitude's slope as you went down. Not land far below: the street on Solitude's arch, 90 m
+		// over the sea floor - Lydia sank to it outside Bryling's House, Dec 19)
 	else if (a->path_i < a->path_n)
 		a->y += (a->path[a->path_i * 3 + 1] - a->y) * fminf(1.0f, dt * 4.0f);
+	{ // Deep water (outdoors: a river, a lake): at the surface, swimming - as the player is - not along its bed
+		float lake = -INFINITY, river = -INFINITY;
+		const int wet = cur_interior < 0 && (terrain_water_at(a->x, a->z, &lake) | objects_water_at_y(a->x, a->y, a->z, &river));
+		const float surface = fmaxf(lake, river) - SWIM_DEPTH;
+		a->swim = wet && surface > a->y;
+		if (a->swim)
+			a->y = surface;
+	}
 	a->phase = fmodf(a->phase + moved / stride, 1.0f); // the feet keep pace with the ground
 	if (a->scripted && fabsf(a->y - y_was) > 0.12f) { // (a step in the way: logged - a scripted walker dropping or climbing at once)
 		static int logged;
@@ -1308,7 +1388,7 @@ static void nudge(Actor *a, float dx, float dz) {
 	}
 	NavRef ref = a->nav;
 	float h;
-	if (navmesh_track(&ref, a->x + dx, a->z + dz, &h) && fabsf(h - a->y) < 0.5f)
+	if (navmesh_track(&ref, a->x + dx, a->y, a->z + dz, &h) && fabsf(h - a->y) < 0.5f)
 		a->x += dx, a->z += dz, a->y = h, a->nav = ref;
 }
 
@@ -1406,6 +1486,7 @@ static void script_step(Actor *a, float dt, float px, float pz) {
 			a->script_next[0] = 0, a->script_once = 0, a->script_t = 0.0f;
 		}
 	}
+	a->no_way_log_s -= dt;
 	if (a->script_follow) {
 		const float d = hypotf(a->x - px, a->z - pz);
 		a->script_repath -= dt;
@@ -1423,8 +1504,13 @@ static void script_step(Actor *a, float dt, float px, float pz) {
 		if (!plan_to(a, a->script_to[0], a->script_to[1], a->script_to[2]) || a->path_n <= 0) {
 			a->path[0] = a->script_to[0], a->path[1] = a->script_to[1], a->path[2] = a->script_to[2];
 			a->path_n = 1; // (no navmesh between: straight there)
-			game_log("actors: %s has no way to (%.0f %.0f %.0f) from (%.0f %.0f %.0f): straight", a->name, a->script_to[0],
-			         a->script_to[1], a->script_to[2], a->x, a->y, a->z);
+			if (a->no_way_log_s <= 0.0f) {
+				game_log("actors: %s has no way to (%.0f %.0f %.0f) from (%.0f %.0f %.0f): straight (%d more since)", a->name,
+				         a->script_to[0], a->script_to[1], a->script_to[2], a->x, a->y, a->z, a->no_way_quiet);
+				a->no_way_log_s = 10.0f, a->no_way_quiet = 0;
+			} else {
+				a->no_way_quiet++;
+			}
 		}
 		a->state = WALKING, a->script_stuck = 0.0f;
 	}
@@ -1588,6 +1674,18 @@ void actors_script_follow(int i, int on) {
 	actors[i].script_follow = on, actors[i].script_clip[0] = 0;
 }
 
+void actors_script_nudge(int i, float dx, float dz) {
+	if (i < 0 || i >= actor_count || !actors[i].scripted || (dx == 0.0f && dz == 0.0f))
+		return;
+	const float l = hypotf(dx, dz), k = l > 0.5f ? 0.5f / l : 1.0f; // (a turn's push: half a metre at most)
+	actors[i].x += dx * k, actors[i].z += dz * k;
+}
+
+void actors_script_stop(int i) {
+	if (i >= 0 && i < actor_count && actors[i].scripted)
+		actors[i].script_walk = 0, actors[i].script_follow = 0, actors[i].state = actors[i].state == WALKING ? IDLE : actors[i].state;
+}
+
 void actors_script_face(int i, float heading) {
 	if (i >= 0 && i < actor_count && actors[i].scripted)
 		actors[i].heading = heading;
@@ -1603,6 +1701,26 @@ void actors_watch(int i) {
 			watched[k] = i;
 			return;
 		}
+}
+
+// People near you stood on the walkable map or the bare ground - a raised floor that isn't either (Whiterun's well's
+// stone base) had their feet in it, Lydia's, the user's Dec 19 shot; you stand on the collision floor. Up onto it, a
+// step's height at most (not onto a table), on the main thread (the collision is the main thread's)
+#define LIFT_RADIUS_M 14.0f
+#define LIFT_STEP_M 0.45f
+void actors_lift_onto_floors(float player_x, float player_z) {
+	for (int i = 0; i < actor_count; i++) {
+		Actor *a = &actors[i];
+		if (!about(a) || a->swim || fabsf(a->x - player_x) > LIFT_RADIUS_M || fabsf(a->z - player_z) > LIFT_RADIUS_M)
+			continue;
+		const float top[3] = {a->x, a->y + LIFT_STEP_M, a->z}, bottom[3] = {a->x, a->y - 0.02f, a->z};
+		const float t = collision_ray(top, bottom);
+		if (t < 1.0f) {
+			const float floor_y = top[1] + (bottom[1] - top[1]) * t;
+			if (floor_y > a->y + 0.02f)
+				a->y = floor_y;
+		}
+	}
 }
 
 void actors_update(float dt_s, float hours, float player_x, float player_z) {
@@ -1984,7 +2102,7 @@ static void emit(Actor *a, int *count) {
 				ABatch *wb = (ABatch *)bt;
 				glGenBuffers(1, &wb->vbo);
 				glBindBuffer(GL_ARRAY_BUFFER, wb->vbo);
-				glBufferData(GL_ARRAY_BUFFER, bt->vcount * sizeof(SrcVertex), bt->src, GL_STATIC_DRAW);
+				gpu_upload_vertices(bt);
 				glGenBuffers(1, &wb->ibo);
 				glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, wb->ibo);
 				glBufferData(GL_ELEMENT_ARRAY_BUFFER, bt->icount * sizeof(uint16_t), bt->idx, GL_STATIC_DRAW);
@@ -2081,7 +2199,9 @@ static int clip_bones(const Actor *a, Xform bone[]) {
 		const Clip *sleep = a->asleep && a->goal ? anim_clip(cs, sleep_clips[k]) : NULL;
 		const Clip *bed = a->bed_anim ? anim_clip(cs, bed_clip_names[k + (a->bed_anim == BED_OUT ? 3 : 0)]) : NULL;
 		const Clip *own = a->scripted && a->script_clip[0] ? anim_clip(cs, a->script_clip) : NULL;
-		const Clip *idle = own ? own : bed ? bed : sleep ? sleep : anim_clip(cs, "idle"), *walk = walk_clip(a);
+		const Clip *swim_idle = a->swim ? anim_clip(cs, "swim_idle") : NULL; // (in deep water: treading it, the stroke as it goes)
+		const Clip *idle = swim_idle ? swim_idle : own ? own : bed ? bed : sleep ? sleep : anim_clip(cs, "idle"),
+		           *walk = swim_idle && anim_clip(cs, "swim") ? anim_clip(cs, "swim") : walk_clip(a);
 		if (!idle)
 			return 0;
 		const float t = own ? (a->script_once ? fminf(a->script_t, idle->duration - 0.001f) : a->script_t)
@@ -2153,15 +2273,56 @@ static void procedural_bones(const Actor *a, Xform bone[]) {
 
 // Characters posed on the GPU when its programs are there (objects_skinning); a talking face
 // (its mouth moved per vertex) and a bound weapon's glow stay on the CPU
+static int cpu_skin_test; // (a test's "hud cpuskin": every character posed on the CPU)
+void actors_test_cpu_skin(int on) {
+	cpu_skin_test = on;
+}
+
 static int gpu_skinning(void) {
 	static int known = -1;
 	if (known < 0)
 		known = objects_skinning();
-	return known;
+	return known && !cpu_skin_test;
 }
 
+// On the GPU a vertex blended toward a second or third bone past the skeleton's first GPU_BONES (fingers, the twist
+// bones) was drawn wrongly - fingers as sticks, gauntlets' cuffs stretched (Vita3K, Dec 19: a vertex on one bone, any
+// bone, was right). Such vertices go to the GPU on their heaviest bone alone; the first-person arms, right before the
+// eyes, are posed on the CPU instead, exactly
+#define GPU_BONES 21
+
 static int gpu_batch(const ABatch *bt) {
-	return !bt->nmouth && bt->alpha != ALPHA_GLOW;
+	return !bt->nmouth && bt->alpha != ALPHA_GLOW && !bt->cpu_pose;
+}
+
+static int blends_high(const SrcVertex *s) {
+	const int w2 = 255 - s->w[0] - s->w[1];
+	return (s->w[1] && s->bone[1] >= GPU_BONES) || (w2 > 0 && s->bone2 >= GPU_BONES);
+}
+
+static void gpu_upload_vertices(const ABatch *bt) {
+	SrcVertex *t = bt->high_bones ? malloc(bt->vcount * sizeof(SrcVertex)) : NULL;
+	if (!t) {
+		glBufferData(GL_ARRAY_BUFFER, bt->vcount * sizeof(SrcVertex), bt->src, GL_STATIC_DRAW);
+		return;
+	}
+	memcpy(t, bt->src, bt->vcount * sizeof(SrcVertex));
+	for (int v = 0; v < bt->vcount; v++) {
+		SrcVertex *o = &t[v];
+		if (!blends_high(o))
+			continue;
+		const int w2 = 255 - o->w[0] - o->w[1];
+		const uint8_t b = o->w[0] >= o->w[1] && o->w[0] >= w2 ? o->bone[0] : o->w[1] >= w2 ? o->bone[1] : o->bone2;
+		o->bone[0] = o->bone[1] = o->bone2 = b, o->w[0] = 255, o->w[1] = 0;
+	}
+	glBufferData(GL_ARRAY_BUFFER, bt->vcount * sizeof(SrcVertex), t, GL_STATIC_DRAW);
+	free(t);
+}
+
+static void mark_high_bones(ABatch *bt) {
+	bt->high_bones = 0;
+	for (int v = 0; v < bt->vcount && !bt->high_bones; v++)
+		bt->high_bones = blends_high(&bt->src[v]);
 }
 
 static float player_eye[3];
@@ -2174,10 +2335,12 @@ int actors_player_eye(float out[3]) {
 	return 1;
 }
 
+static void rag_pose(Actor *a, Xform bone[]); // (ragdolls: below)
 static void skin(Actor *a) {
 	Xform bone[MAX_BONES] = {{{0}}};
 	if (!clip_bones(a, bone))
 		procedural_bones(a, bone);
+	rag_pose(a, bone);
 	if (a->headonly) { // (all the body drawn into the neck: only the head left, in the bone's own pose)
 		float at[3];
 		mul_rv(bone[B_HEAD].r, a->joint[B_HEAD], at);
@@ -2240,6 +2403,30 @@ static void skin(Actor *a) {
 		a->torch_at[0] = a->x + rot[0], a->torch_at[1] = a->y + rot[1], a->torch_at[2] = a->z + rot[2];
 		a->torch_at_frame = skin_frame;
 	}
+	if (a == &player || a == &player1st) { // enchanted blades drawn, in the world (their shaders' particles)
+		a->blade_glow[0] = a->blade_glow[1] = 0;
+		for (int i = 0; i < a->nitems && weapon_drawn; i++) {
+			if (!a->items[i].glow || !a->items[i].equipped || !a->items[i].weapon)
+				continue;
+			if (a->items[i].tip_hand < 0)
+				find_tip(a, i);
+			const int hb = a->items[i].tip_hand;
+			if (hb < 0)
+				continue;
+			const int h = hb == B_RHAND, on = a->items[i].tip_bone;
+			const float *ends[2] = {a->items[i].hilt, a->items[i].tip};
+			for (int e = 0; e < 2; e++) {
+				float p[3], rot[3];
+				mul_rv(bone[on].r, ends[e], p);
+				for (int k = 0; k < 3; k++)
+					p[k] += bone[on].t[k];
+				mul_rv(heading, p, rot);
+				a->blade_at[h][e][0] = a->x + rot[0], a->blade_at[h][e][1] = a->y + rot[1], a->blade_at[h][e][2] = a->z + rot[2];
+			}
+			a->blade_glow[h] = a->items[i].glow, a->blade_element[h] = a->items[i].glow_element;
+		}
+		a->blade_frame = skin_frame;
+	}
 	if (a == &player) { // the eyes, in the world (riding the cart: the view sits where the clip puts the head)
 		float p[3], rot[3];
 		mul_rv(bone[B_HEAD].r, a->joint[B_HEAD], p);
@@ -2250,17 +2437,28 @@ static void skin(Actor *a) {
 		player_eye[0] = a->x + rot[0] * sc, player_eye[1] = a->y + rot[1] * sc, player_eye[2] = a->z + rot[2] * sc;
 		player_eye_frame = skin_frame;
 	}
-	if ((a == &player || a == &player1st) && magic_node_ok[a->female]) { // the palms, in the world
-		static const int hand[2] = {B_LHAND, B_RHAND};
+	const int own = a == &player || a == &player1st;
+	if ((own || a->female == 0 || a->female == 1) && magic_node_ok[a->female]) { // the palms, in the world (yours; a
+		static const int hand[2] = {B_LHAND, B_RHAND};                          //  foe's on the characters' skeleton: a mage's)
+		const float ps = own ? 1.0f : sc;
 		for (int h = 0; h < 2; h++) {
 			float p[3], rot[3];
 			mul_rv(bone[hand[h]].r, magic_node[a->female][h], p);
 			for (int k = 0; k < 3; k++)
 				p[k] += bone[hand[h]].t[k];
 			mul_rv(heading, p, rot);
-			a->palm_at[h][0] = a->x + rot[0], a->palm_at[h][1] = a->y + rot[1], a->palm_at[h][2] = a->z + rot[2];
+			a->palm_at[h][0] = a->x + rot[0] * ps, a->palm_at[h][1] = a->y + rot[1] * ps, a->palm_at[h][2] = a->z + rot[2] * ps;
 		}
 		a->palm_frame = skin_frame;
+	}
+	if (a->female >= 0 && a->female < 3 && body_node_ok[a->female]) { // (a cloak's, a ward's place: on the spine)
+		float p[3], rot[3];
+		mul_rv(bone[B_SPINE].r, body_node[a->female], p);
+		for (int k = 0; k < 3; k++)
+			p[k] += bone[B_SPINE].t[k];
+		mul_rv(heading, p, rot);
+		a->body_at[0] = a->x + rot[0] * sc, a->body_at[1] = a->y + rot[1] * sc, a->body_at[2] = a->z + rot[2] * sc;
+		a->body_frame = skin_frame;
 	}
 	int relight = !a->lit_valid || fabsf(wrap_angle(a->heading - a->lit_heading)) > RELIGHT_RAD;
 	// (a spirit's look - the familiar's white, Become Ethereal's pale blue - on the CPU-posed too: it
@@ -2403,6 +2601,250 @@ void actors_beast_look(int i, int far, float fade) {
 		beasts[i].far = far, beasts[i].fade = fade;
 }
 
+// --- Ragdolls (Skyrim hands a dead body to physics: here, a Vita-sized one) --------------------------
+// Fifteen points on the main joints - hips, chest, head, the arms' and legs' - joined by links of their
+// lengths (and braces that keep the trunk one piece), falling under gravity onto the ground under the body
+// (a plane through five floor heights about it, found as it died) with friction, till it lies still; then
+// it's held as it lies. The bones are posed from the points: the trunk's two halves turned as their points
+// are, each limb's bone the shortest turn to where its points went, everything else carried with its own.
+// Its people only (the characters' skeleton); a body's first pose is whatever it died in.
+#define RAG_N 15
+#define RAG_STEP_S (1.0f / 60.0f)
+#define RAG_MAX_STEPS 6
+#define RAG_LIFE_S 8.0f      // (still moving after this long: held as it is)
+#define RAG_STILL_M 0.0015f  // (a step none of it moves more than this ...
+#define RAG_STILL_S 0.5f     //  ... for this long: at rest)
+#define RAG_GRAVITY 9.8f
+enum { RP_PELVIS, RP_CHEST, RP_HEAD, RP_LUARM, RP_LFARM, RP_LHAND, RP_RUARM, RP_RFARM, RP_RHAND,
+       RP_LTHIGH, RP_LCALF, RP_LFOOT, RP_RTHIGH, RP_RCALF, RP_RFOOT };
+static const unsigned char RAG_BONE[RAG_N] = {B_PELVIS, B_SPINE2, B_HEAD, B_LUARM, B_LFARM, B_LHAND, B_RUARM, B_RFARM,
+                                              B_RHAND, B_LTHIGH, B_LCALF, B_LFOOT, B_RTHIGH, B_RCALF, B_RFOOT};
+static const float RAG_RADIUS[RAG_N] = {0.11f, 0.12f, 0.1f, 0.07f, 0.05f, 0.04f, 0.07f, 0.05f, 0.04f,
+                                        0.08f, 0.06f, 0.05f, 0.08f, 0.06f, 0.05f};
+static const float RAG_PUSH[RAG_N] = {0.7f, 1.0f, 1.1f, 0.9f, 0.9f, 0.9f, 0.9f, 0.9f, 0.9f, 0.4f, 0.3f, 0.25f, 0.4f, 0.3f, 0.25f};
+// The parts that turn (drivers): which points set their turn, and the point each is carried with
+enum { RD_PELVIS, RD_CHEST, RD_HEAD, RD_LUARM, RD_LFARM, RD_RUARM, RD_RFARM, RD_LTHIGH, RD_LCALF, RD_RTHIGH, RD_RCALF, RD_N };
+static const unsigned char RD_ANCHOR[RD_N] = {RP_PELVIS, RP_CHEST, RP_HEAD, RP_LUARM, RP_LFARM, RP_RUARM, RP_RFARM,
+                                              RP_LTHIGH, RP_LCALF, RP_RTHIGH, RP_RCALF};
+// (a limb's: from its point to the next, its parent part's turn first)
+static const signed char RD_TO[RD_N] = {-1, -1, RP_HEAD, RP_LFARM, RP_LHAND, RP_RFARM, RP_RHAND, RP_LCALF, RP_LFOOT, RP_RCALF, RP_RFOOT};
+static const signed char RD_FROM[RD_N] = {-1, -1, RP_CHEST, RP_LUARM, RP_LFARM, RP_RUARM, RP_RFARM, RP_LTHIGH, RP_LCALF, RP_RTHIGH, RP_RCALF};
+static const signed char RD_PARENT[RD_N] = {-1, -1, RD_CHEST, RD_CHEST, RD_LUARM, RD_CHEST, RD_RUARM, RD_PELVIS, RD_LTHIGH, RD_PELVIS, RD_RTHIGH};
+static const signed char BONE_DRIVER[BONE_COUNT] = {
+	RD_PELVIS, RD_PELVIS, RD_LTHIGH, RD_LCALF, RD_LCALF, RD_RTHIGH, RD_RCALF, RD_RCALF, RD_CHEST, RD_CHEST, RD_CHEST, RD_HEAD,
+	RD_HEAD, RD_CHEST, RD_LUARM, RD_LFARM, RD_LFARM, RD_CHEST, RD_RUARM, RD_RFARM, RD_RFARM, RD_HEAD};
+// Links: 1 held at its length, 0 only kept from closing past a share of it (an elbow, a knee: not folded flat)
+static const unsigned char RAG_LINK[][3] = {
+	{RP_PELVIS, RP_CHEST, 1}, {RP_CHEST, RP_HEAD, 1}, {RP_CHEST, RP_LUARM, 1}, {RP_CHEST, RP_RUARM, 1}, {RP_LUARM, RP_RUARM, 1},
+	{RP_PELVIS, RP_LUARM, 1}, {RP_PELVIS, RP_RUARM, 1}, {RP_HEAD, RP_LUARM, 1}, {RP_HEAD, RP_RUARM, 1},
+	{RP_LUARM, RP_LFARM, 1}, {RP_LFARM, RP_LHAND, 1}, {RP_RUARM, RP_RFARM, 1}, {RP_RFARM, RP_RHAND, 1},
+	{RP_PELVIS, RP_LTHIGH, 1}, {RP_PELVIS, RP_RTHIGH, 1}, {RP_LTHIGH, RP_RTHIGH, 1}, {RP_CHEST, RP_LTHIGH, 1}, {RP_CHEST, RP_RTHIGH, 1},
+	{RP_LTHIGH, RP_LCALF, 1}, {RP_LCALF, RP_LFOOT, 1}, {RP_RTHIGH, RP_RCALF, 1}, {RP_RCALF, RP_RFOOT, 1},
+	{RP_LUARM, RP_LHAND, 0}, {RP_RUARM, RP_RHAND, 0}, {RP_LTHIGH, RP_LFOOT, 0}, {RP_RTHIGH, RP_RFOOT, 0},
+	{RP_CHEST, RP_LCALF, 0}, {RP_CHEST, RP_RCALF, 0}, {RP_HEAD, RP_PELVIS, 0}};
+#define RAG_LINKS (int)(sizeof(RAG_LINK) / sizeof(RAG_LINK[0]))
+enum { RAG_OFF, RAG_SEED, RAG_ON, RAG_REST };
+typedef struct {
+	int state;
+	float push[3];               // (seeding: the body's start, the model's own axes)
+	float g0, gx, gz;            // the ground: y = g0 + gx x + gz z (the model's axes, about its origin)
+	float pending, life, still;  // time to step; how long it's moved; how long it's been still
+	float p[RAG_N][3], prev[RAG_N][3], j0[RAG_N][3], rest[RAG_LINKS];
+	float frame0[2][9];          // the trunk's halves as it died (their axes as columns)
+	float dir0[RD_N][3];         // each limb's way as it died
+	Xform base[MAX_BONES];       // the pose it died in
+	signed char driver[MAX_BONES];
+} Ragdoll;
+static Ragdoll rags[MAX_BEASTS];
+
+static void v_norm(float v[3]) {
+	const float l = sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+	if (l > 1e-6f)
+		v[0] /= l, v[1] /= l, v[2] /= l;
+}
+// Axes from an up way and a side way (columns: side, up, forward)
+static void rag_frame(const float up_in[3], const float side_in[3], float m[9]) {
+	float u[3] = {up_in[0], up_in[1], up_in[2]}, sd[3];
+	v_norm(u);
+	const float d = side_in[0] * u[0] + side_in[1] * u[1] + side_in[2] * u[2];
+	for (int k = 0; k < 3; k++)
+		sd[k] = side_in[k] - u[k] * d;
+	v_norm(sd);
+	const float f[3] = {sd[1] * u[2] - sd[2] * u[1], sd[2] * u[0] - sd[0] * u[2], sd[0] * u[1] - sd[1] * u[0]};
+	for (int r = 0; r < 3; r++)
+		m[r * 3 + 0] = sd[r], m[r * 3 + 1] = u[r], m[r * 3 + 2] = f[r];
+}
+// The shortest turn taking way a to way b (both of length 1)
+static void rag_arc(const float a[3], const float b[3], float m[9]) {
+	const float c = a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+	float ax[3] = {a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]};
+	const float s = sqrtf(ax[0] * ax[0] + ax[1] * ax[1] + ax[2] * ax[2]);
+	if (s < 1e-5f) { // (the same way - or turned right round: as it was)
+		const float id[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+		memcpy(m, id, sizeof(id));
+		return;
+	}
+	for (int k = 0; k < 3; k++)
+		ax[k] /= s;
+	const float t = 1.0f - c, x = ax[0], y = ax[1], z = ax[2];
+	const float r[9] = {c + t * x * x, t * x * y - s * z, t * x * z + s * y,
+	                    t * x * y + s * z, c + t * y * y, t * y * z - s * x,
+	                    t * x * z - s * y, t * y * z + s * x, c + t * z * z};
+	memcpy(m, r, sizeof(r));
+}
+static void rag_dir(const float p[RAG_N][3], int from, int to, float out[3]) {
+	for (int k = 0; k < 3; k++)
+		out[k] = p[to][k] - p[from][k];
+	v_norm(out);
+}
+static void rag_trunk(const float p[RAG_N][3], float out[2][9]) {
+	float up[3], hips[3], shoulders[3];
+	for (int k = 0; k < 3; k++)
+		up[k] = p[RP_CHEST][k] - p[RP_PELVIS][k], hips[k] = p[RP_RTHIGH][k] - p[RP_LTHIGH][k],
+		shoulders[k] = p[RP_RUARM][k] - p[RP_LUARM][k];
+	rag_frame(up, hips, out[0]);
+	rag_frame(up, shoulders, out[1]);
+}
+
+static void rag_seed(Actor *a, Ragdoll *r, const Xform bone[]) {
+	memcpy(r->base, bone, sizeof(Xform) * (a->nbones < MAX_BONES ? a->nbones : MAX_BONES));
+	for (int i = 0; i < RAG_N; i++) {
+		const int b = RAG_BONE[i];
+		mul_rv(bone[b].r, a->joint[b], r->p[i]);
+		for (int k = 0; k < 3; k++) {
+			r->p[i][k] += bone[b].t[k];
+			r->j0[i][k] = r->p[i][k];
+			r->prev[i][k] = r->p[i][k] - r->push[k] * RAG_PUSH[i] * RAG_STEP_S;
+		}
+	}
+	for (int l = 0; l < RAG_LINKS; l++) {
+		const float *x = r->p[RAG_LINK[l][0]], *y = r->p[RAG_LINK[l][1]];
+		r->rest[l] = sqrtf((x[0] - y[0]) * (x[0] - y[0]) + (x[1] - y[1]) * (x[1] - y[1]) + (x[2] - y[2]) * (x[2] - y[2]));
+	}
+	rag_trunk(r->p, r->frame0);
+	for (int d = 0; d < RD_N; d++)
+		if (RD_TO[d] >= 0)
+			rag_dir(r->p, RD_FROM[d], RD_TO[d], r->dir0[d]);
+	for (int b = 0; b < a->nbones && b < MAX_BONES; b++) { // (a bone off the main ones: carried with its nearest main one)
+		int m = b, guard = 0;
+		while (m >= BONE_COUNT && guard++ < MAX_BONES && a->parent[m] >= 0)
+			m = a->parent[m];
+		r->driver[b] = m >= 0 && m < BONE_COUNT ? BONE_DRIVER[m] : RD_CHEST;
+	}
+	r->life = r->still = 0.0f, r->state = RAG_ON;
+}
+
+static void rag_step(Ragdoll *r) {
+	const float g = RAG_GRAVITY * RAG_STEP_S * RAG_STEP_S;
+	float moved = 0.0f;
+	for (int i = 0; i < RAG_N; i++) {
+		float *p = r->p[i], *q = r->prev[i], np[3];
+		for (int k = 0; k < 3; k++)
+			np[k] = p[k] + (p[k] - q[k]) * 0.995f;
+		np[1] -= g;
+		for (int k = 0; k < 3; k++)
+			q[k] = p[k], p[k] = np[k];
+	}
+	for (int it = 0; it < 6; it++) {
+		for (int l = 0; l < RAG_LINKS; l++) {
+			float *x = r->p[RAG_LINK[l][0]], *y = r->p[RAG_LINK[l][1]];
+			const float d[3] = {y[0] - x[0], y[1] - x[1], y[2] - x[2]};
+			const float len = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+			const float want = RAG_LINK[l][2] ? r->rest[l] : r->rest[l] * 0.55f;
+			if (len < 1e-5f || (!RAG_LINK[l][2] && len >= want))
+				continue;
+			const float f = (len - want) / len * 0.5f;
+			for (int k = 0; k < 3; k++)
+				x[k] += d[k] * f, y[k] -= d[k] * f;
+		}
+		for (int i = 0; i < RAG_N; i++) { // (the ground: not through it - and, on it, held by friction)
+			float *p = r->p[i], *q = r->prev[i];
+			const float floor = r->g0 + r->gx * p[0] + r->gz * p[2] + RAG_RADIUS[i];
+			if (p[1] < floor) {
+				p[1] = floor;
+				q[0] = p[0] - (p[0] - q[0]) * 0.5f, q[2] = p[2] - (p[2] - q[2]) * 0.5f;
+				if (q[1] < p[1] - 0.05f) // (no bounce)
+					q[1] = p[1] - 0.05f;
+			}
+		}
+	}
+	for (int i = 0; i < RAG_N; i++)
+		for (int k = 0; k < 3; k++)
+			moved = fmaxf(moved, fabsf(r->p[i][k] - r->prev[i][k]));
+	r->life += RAG_STEP_S;
+	r->still = moved < RAG_STILL_M ? r->still + RAG_STEP_S : 0.0f;
+	if (r->still > RAG_STILL_S || r->life > RAG_LIFE_S)
+		r->state = RAG_REST;
+}
+
+// The bones posed from the points
+static void rag_apply(const Actor *a, Ragdoll *r, Xform bone[]) {
+	float q[RD_N][9], now[2][9];
+	rag_trunk(r->p, now);
+	for (int h = 0; h < 2; h++) { // (a trunk half's turn: its axes now times its axes then, undone)
+		float inv[9];
+		for (int i = 0; i < 3; i++)
+			for (int j = 0; j < 3; j++)
+				inv[i * 3 + j] = r->frame0[h][j * 3 + i];
+		mul_rr(now[h], inv, q[h]);
+	}
+	for (int d = 2; d < RD_N; d++) { // (in order: each after the part it hangs from)
+		float was[3], cur[3], arc[9];
+		mul_rv(q[RD_PARENT[d]], r->dir0[d], was);
+		rag_dir(r->p, RD_FROM[d], RD_TO[d], cur);
+		rag_arc(was, cur, arc);
+		mul_rr(arc, q[RD_PARENT[d]], q[d]);
+	}
+	for (int b = 0; b < a->nbones && b < MAX_BONES; b++) {
+		const int d = r->driver[b], ap = RD_ANCHOR[d];
+		float off[3];
+		for (int k = 0; k < 3; k++)
+			off[k] = r->base[b].t[k] - r->j0[ap][k];
+		mul_rr(q[d], r->base[b].r, bone[b].r);
+		mul_rv(q[d], off, bone[b].t);
+		for (int k = 0; k < 3; k++)
+			bone[b].t[k] += r->p[ap][k];
+	}
+}
+
+// In skin(): a ragdoll's body - seeded from this pose, stepped for the time gone, posed from its points
+static void rag_pose(Actor *a, Xform bone[]) {
+	const int i = (int)(a - beasts);
+	if (i < 0 || i >= MAX_BEASTS || rags[i].state == RAG_OFF || a->nbones < BONE_COUNT - 1 || (a->female != 0 && a->female != 1))
+		return; // (the characters' skeleton only)
+	Ragdoll *r = &rags[i];
+	if (r->state == RAG_SEED)
+		rag_seed(a, r, bone);
+	float t = fminf(r->pending, RAG_STEP_S * RAG_MAX_STEPS);
+	r->pending = 0.0f;
+	for (; r->state == RAG_ON && t > RAG_STEP_S * 0.5f; t -= RAG_STEP_S)
+		rag_step(r);
+	rag_apply(a, r, bone);
+}
+
+void actors_beast_ragdoll(int i, const float push[3], const float ground[3]) {
+	if (i < 0 || i >= MAX_BEASTS || !beast_used[i])
+		return;
+	Actor *a = &beasts[i];
+	Ragdoll *r = &rags[i];
+	if (!push) { // (off: posed by its clip again)
+		r->state = RAG_OFF;
+		return;
+	}
+	// (into the model's own axes: the world's turned back by its heading - it lies level, its pitch and roll 0)
+	const float ch = cosf(a->heading), sh = sinf(a->heading), sc = a->scale > 0.0f ? a->scale : 1.0f;
+	r->push[0] = ch * push[0] - sh * push[2], r->push[1] = push[1], r->push[2] = sh * push[0] + ch * push[2];
+	// (the ground's slope: world x, z into the model's)
+	r->g0 = (ground[0] - a->y) / sc;
+	r->gx = ch * ground[1] - sh * ground[2], r->gz = sh * ground[1] + ch * ground[2];
+	r->pending = 0.0f, r->state = RAG_SEED;
+	a->pitch = a->roll = 0.0f;
+}
+
+int actors_beast_ragdoll_on(int i) {
+	return i >= 0 && i < MAX_BEASTS && rags[i].state != RAG_OFF;
+}
+
 void actors_beast_fall(int i, float pitch, float roll) {
 	if (i >= 0 && i < MAX_BEASTS && beast_used[i])
 		beasts[i].pitch = pitch, beasts[i].roll = roll;
@@ -2416,6 +2858,7 @@ int actors_beast_spawn(int kind) {
 			continue;
 		Actor *a = &beasts[i];
 		memset(a, 0, sizeof(*a));
+		rags[i].state = RAG_OFF;
 		if (!load_actor(beast_paths[kind], a))
 			return -1;
 		a->female = beast_set_of[kind];
@@ -2462,6 +2905,8 @@ void actors_beast_pose(int i, float x, float y, float z, float heading, const ch
 	Actor *a = &beasts[i];
 	const ClipSet *cs = &clip_sets[a->female];
 	a->x = x, a->y = y, a->z = z, a->heading = heading;
+	if (rags[i].state == RAG_ON) // (a ragdoll: its time to step, taken as it's posed)
+		rags[i].pending += dt;
 	const Clip *c = anim_clip(cs, clip);
 	if (!c)
 		return;
@@ -2599,6 +3044,8 @@ void actors_prepare(float cam_x, float cam_z) {
 	}
 }
 
+static int only_player; // (the pause menu's still: you alone)
+
 void actors_draw(float cam_x, float cam_z) {
 	static unsigned posed_total, drawn_total, frames;
 	static unsigned long long skin_us_total, skin_us_peak;
@@ -2612,7 +3059,7 @@ void actors_draw(float cam_x, float cam_z) {
 	int count = 0, shown = 0, beasts_now = 0;
 	static int beasts_shown;
 	const int posed = posed_now;
-	for (int j = 0; j < order_n; j++) {
+	for (int j = 0; j < order_n && !only_player; j++) {
 		emit(&actors[order[j]], &count);
 		shown++;
 	}
@@ -2631,7 +3078,7 @@ void actors_draw(float cam_x, float cam_z) {
 		skin(&player);
 		emit(&player, &count);
 	}
-	for (int j = 0; j < beast_n; j++) { // creatures
+	for (int j = 0; j < beast_n && !only_player; j++) { // creatures
 		emit(&beasts[beast_order[j]], &count);
 		beasts_now++;
 	}
@@ -2877,6 +3324,10 @@ void actors_player_ride(const float pos[3], float heading_rad, const char *idle)
 	player.heading = heading_rad;
 }
 
+void actors_player_unseat(void) { // (moved away while sat - out of jail from its cell's bed: up at once, where you are)
+	seat.mode = SEAT_NONE, seat.t = 0.0f;
+}
+
 void actors_player_stand(void) {
 	if (seat.mode != SEAT_ON)
 		return;
@@ -2984,9 +3435,25 @@ static float bow_draw_t = -1.0f; // a bow being drawn: how long (actors_player_b
 // An upper-body clip over target with weight w: its spine turned as the clip turns the whole
 // torso (Skyrim's bow draw, swings and blocks turn the body at its COM - side-on to draw a
 // bow; laid over another pose's hips, the arms would point the wrong way), the legs left alone
+static float overlay_twist_max = 3.2f; // (radians: the overlay's spine off the legs' at most - moving, TWIST_MOVING_RAD)
+#define TWIST_MOVING_RAD 0.7f // (walking or running: a swing turns the spine this far from the walk's at most)
+static int overlay_whole_turn; // (a bow's draw and release: the whole side-on turn even moving - capped, the bow
+                               //  swung off to the left of the crosshair as you walked while aiming, a tester's)
+
 static void overlay_upper(const ClipSet *cs, BonePose *target, const BonePose *move, float w) {
 	BonePose lean = target[B_SPINE];
 	match_model_rotation(cs, target, move, B_SPINE, &lean);
+	{ // (moving, the walk turns the hips the way you go: the clip's torso turned to its own way too was a twist at the
+	  //  waist that stretched the skin - a tester's, walking and attacking. Its turn kept within the cap of the walk's)
+		const float *a = target[B_SPINE].q, *b = lean.q;
+		const float dot = fabsf(a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3]);
+		const float angle = 2.0f * acosf(fminf(1.0f, dot));
+		if (angle > overlay_twist_max && !overlay_whole_turn) {
+			BonePose capped = target[B_SPINE];
+			anim_blend(&capped, &lean, 1, overlay_twist_max / angle);
+			lean = capped;
+		}
+	}
 	for (int b = 0; b < cs->bones; b++)
 		if (b != B_SPINE && upper_body(cs, b))
 			anim_blend(&target[b], &move[b], 1, w);
@@ -3001,7 +3468,9 @@ static void fight_pose(const ClipSet *cs, BonePose *target, float dt, int whole)
 		draw = anim_clip(cs, "bow_draw");
 	if (draw) { // (drawn back, then held at full draw)
 		anim_sample(cs, draw, fminf(bow_draw_t, draw->duration - 0.001f), move);
+		overlay_whole_turn = 1;
 		overlay_upper(cs, target, move, 1.0f);
+		overlay_whole_turn = 0;
 	}
 	if (dt > 0.0f)
 		block_w += ((block_clip[0] ? 1.0f : 0.0f) - block_w) * fminf(1.0f, dt * 10.0f);
@@ -3023,8 +3492,11 @@ static void fight_pose(const ClipSet *cs, BonePose *target, float dt, int whole)
 	anim_sample(cs, c, fminf(attack.t, c->duration - 0.001f), move);
 	if (whole)
 		anim_blend(target, move, cs->bones, w);
-	else
+	else {
+		overlay_whole_turn = !strncmp(attack.clip, "bow", 3);
 		overlay_upper(cs, target, move, w);
+		overlay_whole_turn = 0;
+	}
 }
 
 void actors_player_bow(float draw_s) {
@@ -3048,10 +3520,44 @@ int actors_player_palms(float out[2][3]) {
 	return 1;
 }
 
+int actors_player_blades(float out[2][2][3], unsigned glow[2], int element[2], int *first_person) {
+	const Actor *a = player1st_shown ? &player1st : player_shown ? &player : NULL;
+	if (!a || a->blade_frame != skin_frame || !(a->blade_glow[0] | a->blade_glow[1]))
+		return 0;
+	memcpy(out, a->blade_at, sizeof(a->blade_at));
+	glow[0] = a->blade_glow[0], glow[1] = a->blade_glow[1];
+	element[0] = a->blade_element[0], element[1] = a->blade_element[1];
+	*first_person = a == &player1st;
+	return 1;
+}
+
+int actors_beast_palms(int i, float out[2][3]) {
+	if (i < 0 || i >= MAX_BEASTS || !beast_used[i])
+		return 0;
+	const Actor *a = &beasts[i];
+	if (a->female < 0 || a->female > 1 || !magic_node_ok[a->female] || skin_frame - a->palm_frame > 4)
+		return 0;
+	memcpy(out, a->palm_at, sizeof(a->palm_at));
+	return 1;
+}
+
+int actors_player_body_at(float out[3], float *heading, int *first_person) {
+	const Actor *a = player1st_shown ? &player1st : player_shown ? &player : NULL;
+	if (!a || skin_frame - a->body_frame > 2)
+		return 0;
+	memcpy(out, a->body_at, sizeof(a->body_at));
+	*heading = a->heading, *first_person = a == &player1st;
+	return 1;
+}
+
 static int player_faces_camera;
 static float player_face_turn; // (degrees: the right stick turning you round in the race menu)
 
 static int player_faces_view;
+
+void actors_only_player(int on) {
+	only_player = on;
+}
 
 void actors_player_face_view(int on) {
 	player_faces_view = on;
@@ -3081,6 +3587,7 @@ void actors_player_update(float x, float y, float z, float yaw_deg, float vx, fl
                           int swimming, int sneaking, float dt, int shown) {
 	Actor *a = &player;
 	player_shown = shown && player_loaded;
+	overlay_twist_max = hypotf(vx, vz) > 0.5f ? TWIST_MOVING_RAD : 3.2f; // (standing: a swing's, a bow's whole turn)
 	player_sneaking = sneaking;
 	if (!player_loaded)
 		return;
@@ -3419,9 +3926,24 @@ void actors_first_update(const float eye[3], float yaw_deg, float pitch_deg, flo
 	a->has_pose = 1;
 }
 
+static int test_first_log;
+void actors_first_log(void) {
+	test_first_log = 1;
+}
+
 void actors_draw_first(void) {
 	if (!player1st_shown)
 		return;
+	if (test_first_log) { // (a test's: what the first-person arms are drawn from)
+		test_first_log = 0;
+		for (int b = 0; b < player1st.nbatches; b++) {
+			const ABatch *bt = &player1st.batches[b];
+			if (batch_shown(&player1st, bt))
+				game_log("first person: batch %d part %d (%s) %d vertices%s%s", b, bt->part,
+				         bt->part > 0 && bt->part <= player1st.nitems ? player1st.items[bt->part - 1].name : "skin",
+				         bt->vcount, bt->morph ? ", morphed" : "", gpu_batch(bt) && gpu_skinning() ? ", GPU" : ", CPU");
+		}
+	}
 	skin(&player1st);
 	int count = 0;
 	emit(&player1st, &count);
@@ -3525,6 +4047,7 @@ int actors_player_add_gear(const char *path, const char *name, uint32_t slots, i
 			continue;
 		snprintf(a->items[item].name, sizeof(a->items[0].name), "%s", name);
 		a->items[item].slots = slots, a->items[item].equipped = 0, a->items[item].weapon = weapon; a->items[item].tint = 0, a->items[item].glow = 0;
+		a->items[item].glow_element = -1, a->items[item].tip_hand = -1;
 		a->items[item].hidden_by = 0, a->items[item].part = 0;
 		const int first = a->nbatches;
 		if (!add_gear(a, d, size, k, item)) {
@@ -3567,12 +4090,15 @@ void actors_player_toggle(int i) {
 		player.batches[b].lit = 0; // (re-lit when next shown)
 }
 
-void actors_player_glow(int item, unsigned rgb) {
+void actors_player_glow(int item, unsigned rgb, int element) {
 	for (int k = 0; k < 2; k++) {
 		Actor *a = k ? &player1st : &player;
-		if (item < 0 || item >= a->nitems || a->items[item].glow == rgb)
+		if (item < 0 || item >= a->nitems)
 			continue;
-		a->items[item].glow = rgb;
+		a->items[item].glow_element = element;
+		if (a->items[item].glow == rgb)
+			continue;
+		a->items[item].glow = rgb, a->items[item].tip_hand = -1;
 		for (int b = 0; b < a->nbatches; b++)
 			if (a->batches[b].part == item + 1)
 				a->batches[b].lit = 0;
@@ -3589,4 +4115,10 @@ void actors_player_tint(int item, int on) {
 			if (a->batches[b].part == item + 1)
 				a->batches[b].lit = 0;
 	}
+}
+
+void actors_tilt(int i, float pitch, float roll) { // (sat in the opening's cart: tilted with it)
+	if (i < 0 || i >= actor_count)
+		return;
+	actors[i].pitch = pitch, actors[i].roll = roll;
 }

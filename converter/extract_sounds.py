@@ -271,6 +271,13 @@ EVENTS.update({
     "wolf_death": ([r"fx\\npc\\wolf\\death"], 0),
     "wolf_breathe": ([r"fx\\npc\\wolf\\breathe\\"], 0),  # (a familiar at your side: its breathing now and then)
     "mag_conjure": ([r"fx\\mag\\conjure\\impact\\"], 0),  # (a summons appearing)
+    # (a summons' portal, at its own marks - SoundPlay text keys in magic\summontargetfx.nif)
+    "mag_conjure_portal": ([r"fx\\mag\\conjure\\mag_conjure_portal\.wav"], 0),
+    "mag_portal_open": ([r"fx\\mag\\conjure\\mag_conjure_portal_open_2d"], 0),
+    "mag_portal_close": ([r"fx\\mag\\conjure\\mag_conjure_portal_close_2d"], 0),
+    "mag_ward_cast": ([r"fx\\mag\\wardtest\\mag_wardtest_cast\.wav"], 0),  # (a ward raised, struck, broken)
+    "mag_ward_absorb": ([r"fx\\mag\\wardtest\\mag_wardtest_absorb"], 0),
+    "mag_ward_break": ([r"fx\\mag\\wardtest\\mag_wardtest_break"], 0),
     # (the werewolf's - Beast Form's and the Companions' werewolves: its change, claws, feeding, the blood
     # ritual's cut)
     "werewolf_growl": ([r"fx\\npc\\werewolf\\growl\\"], 0),

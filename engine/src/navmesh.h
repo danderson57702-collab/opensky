@@ -39,7 +39,8 @@ int navmesh_locate_level(float x, float y, float z, float max_dy, NavRef *ref, f
 int navmesh_nearest_level(float x, float y, float z, float max_m, float max_dy, NavRef *ref, float out[3]);
 // Follows a ref to the triangle under (x, z) through neighbouring triangles (cheap when
 // the point moved a little). Returns 1 and the surface height, 0 if it fell off.
-int navmesh_track(NavRef *ref, float x, float z, float *height);
+int navmesh_track(NavRef *ref, float x, float y, float z, float *height); // (y: the walker's own height - its floor, not
+                                                                          //  a walkway above or below)
 
 // Path from (from, fx..fz) to (to, tx..tz) as corner points (x, y, z) ending at the goal,
 // at most max_points. Returns the point count, or 0 if there is no path through the

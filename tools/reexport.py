@@ -80,6 +80,8 @@ def run(pack):
     worldmap.export(lo, cells, pack, bounds, StringTables(lo))
     weather.export(lo, pack)
     extract_sounds.export(pack)
+    import lod
+    lod.run(pack, models)  # (Skyrim's distant buildings, rocks and trees, per cell: past the loaded ones)
     E.write_model_table(models, pack)
     import gametext
     gametext.export(lo, StringTables(lo), pack)  # (the game's own words the engine shows: none are in the program)
