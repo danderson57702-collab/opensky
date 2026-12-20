@@ -960,7 +960,8 @@ int creatures_nearest_body(const float at[3], float range, float out[3], float *
 		if (!c->used || c->state == DEAD || c->ally || c->held || !c->hostile || c->state == AMBUSH)
 			continue;
 		const Kind *k = &kinds[c->kind];
-		if (fabsf(c->pos[1] - at[1]) > fmaxf(3.0f, k->height))
+		const float up = c->pos[1] - at[1]; // (its feet over theirs: a dragon in the air, hovering or circling, out of a
+		if (up > 2.0f || -up > fmaxf(3.0f, k->height)) // sword's reach - not gone for: a follower stood under one, Dec 20)
 			continue;
 		float near[2];
 		const float t = body_near(c, at[0], at[2], near), d = hypotf(near[0] - at[0], near[1] - at[2]) - t;

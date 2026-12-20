@@ -416,7 +416,8 @@ void followers_update(float dt, const float feet[3], float yaw_deg, int place) {
 			creatures_blame_player(1);
 			if (struck > 0)
 				sfx_play_at("wpn_hit_blade", at, 30.0f);
-			game_log("followers: %s strikes from %.1f m off its body (%d struck)", actors_id(a), gap, struck);
+			game_log("followers: %s strikes from %.1f m off its body (%d struck), at height %.1f (you %.1f)", actors_id(a), gap,
+			         struck, at[1], feet[1]);
 		}
 	} else if (engaged) {
 		actors_script_follow(a, 1);

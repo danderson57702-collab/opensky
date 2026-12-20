@@ -1713,7 +1713,16 @@ void actors_lift_onto_floors(float player_x, float player_z) {
 		Actor *a = &actors[i];
 		if (!about(a) || a->swim || fabsf(a->x - player_x) > LIFT_RADIUS_M || fabsf(a->z - player_z) > LIFT_RADIUS_M)
 			continue;
-		const float top[3] = {a->x, a->y + LIFT_STEP_M, a->z}, bottom[3] = {a->x, a->y - 0.02f, a->z};
+		// (from the ground under them - the walkable map, else the land - not from where they stand: from their feet,
+		// each frame's lift was the next one's start, and a follower in a fight held against a tower's wall climbed it
+		// a step a frame into the sky, the user's Dec 20 shot; none for one already a step over that ground)
+		float g;
+		NavRef r = a->nav;
+		if (!(r.tri >= 0 && navmesh_track(&r, a->x, a->y, a->z, &g)) && !(cur_interior < 0 && terrain_height_at(a->x, a->z, &g)))
+			continue;
+		if (a->y > g + LIFT_STEP_M)
+			continue;
+		const float top[3] = {a->x, g + LIFT_STEP_M, a->z}, bottom[3] = {a->x, g - 0.02f, a->z};
 		const float t = collision_ray(top, bottom);
 		if (t < 1.0f) {
 			const float floor_y = top[1] + (bottom[1] - top[1]) * t;
