@@ -1,7 +1,8 @@
 # OpenSKY beta 3
 
-> **Updated Dec 20:** `OpenSKY_Native.vpk` was replaced with a fix: followers (Lydia) no longer climb walls into the
-> sky during dragon fights, and no longer go for a dragon still in the air. The older-style `opensky.vpk` was
+> **Updated Dec 20:** `OpenSKY_Native.vpk` was replaced with two fixes: looking at the sun with Sun rays on no longer
+> whites out the screen, and followers (Lydia) no longer climb walls into the sky during dragon fights (nor go for a
+> dragon still in the air). The older-style `opensky.vpk` was
 > removed, so there is now one program. If you downloaded beta 3 earlier, download `OpenSKY_Native.vpk` again and
 > install it over the old one (your data doesn't need remaking).
 

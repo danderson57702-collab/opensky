@@ -375,7 +375,10 @@ static int sun_rays(ObjectsSprite *out, float x, float y, float z, float yaw_deg
 	const float f[3] = {sinf(yr) * cosf(pr), sinf(pr), -cosf(yr) * cosf(pr)};
 	const float facing = fmaxf(0.0f, f[0] * d[0] + f[1] * d[1] + f[2] * d[2]);
 	const float low = 1.0f - fminf(1.0f, fmaxf(0.0f, d[1]) * 2.5f); // (low in the sky: warmer, the beams longer)
-	const uint8_t cr = 255, cg = (uint8_t)(238 - 34 * low), cb = (uint8_t)(214 - 70 * low);
+	// (half: the effects' shader doubles a sprite's colour - Vita3K clamps that at white, the Vita doesn't, so at full
+	// colour the glare, the bloom and the beams each added twice the light on the Vita and the screen went white
+	// looking at the sun, the user's "flash bang", Dec 20; at half, the same light on both)
+	const uint8_t cr = 128, cg = (uint8_t)((238 - 34 * low) / 2), cb = (uint8_t)((214 - 70 * low) / 2);
 	const float at[3] = {x + d[0] * SUN_RAYS_AT_M, y + d[1] * SUN_RAYS_AT_M, z + d[2] * SUN_RAYS_AT_M};
 	const float soft = mode == 1 ? 0.55f : 1.0f;
 	int n = 0;
@@ -4599,7 +4602,12 @@ int main(void) {
 			} else if (act.kind == AT_LOOKAT) { // ("lookat x z": the view turned to that point)
 				float lx, lz;
 				float at[3];
-				if (sscanf(act.arg, "%f %f", &lx, &lz) == 2)
+				if (!strcmp(act.arg, "sun")) { // ("lookat sun": straight at it - the sun rays' test)
+					const float *d = lighting_sky()->sun_dir;
+					yaw = atan2f(d[0], -d[2]) * 180.0f / (float)M_PI;
+					pitch = asinf(fmaxf(-1.0f, fminf(1.0f, d[1]))) * 180.0f / (float)M_PI;
+					game_log("autotest: lookat sun - yaw %.0f pitch %.0f", yaw, pitch);
+				} else if (sscanf(act.arg, "%f %f", &lx, &lz) == 2)
 					yaw = atan2f(lx - player.x, -(lz - player.z)) * 180.0f / (float)M_PI, pitch = -5.0f;
 				else if (creatures_find_titled(act.arg, at)) // ("lookat bandit": at one awake by its title)
 					yaw = atan2f(at[0] - player.x, -(at[2] - player.z)) * 180.0f / (float)M_PI, pitch = -10.0f;
