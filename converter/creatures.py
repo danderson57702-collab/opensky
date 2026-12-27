@@ -831,80 +831,6 @@ class Kinds:
         Destruction (its perks: Skyrim's Destruction Dual Casting)."""
         return mage_spells(self.lo, self.r.template(npc, 0x8))[3], _dual_caster(self.lo, npc)
 
-
-def _dual_caster(lo, npc):
-    for t, v in npc.subrecords():
-        if t == "PRKR" and len(v) >= 4:
-            p = lo.record(lo.global_id(npc.plugin, _u32(v)), types=("PERK",))
-            if p is not None and (p.editor_id() or "") == "DestructionDualCasting":
-                return 1
-    return 0
-
-
-ARCH_WARD, ARCH_FLESH, ARCH_CLOAK = 32, 34, 35  # (MGEF archetypes: Skyrim's ward - WardPower -, Oakflesh's, a cloak's)
-
-
-def mage_spells(lo, rec):
-    """A spell list's (rec: the NPC, or the template its spells come from) - see Kinds._mage: the bolt,
-    the summons, the healing, then {"bolt", "heal", "ward": key, "flesh", "cloak": (key, magnitude)}."""
-    spells = []
-
-    def take(form, plugin, depth=0):
-        r = lo.record(lo.global_id(plugin, form), types=("SPEL", "LVSP"))
-        if r is None or depth > 4:
-            return
-        if r.type == "SPEL":
-            spells.append(r)
-            return
-        best = None
-        for t, v in r.subrecords():  # (a leveled list: its highest entry within reach)
-            if t == "LVLO" and len(v) >= 8 and struct.unpack_from("<H", v)[0] <= LEVEL:
-                best = _u32(v, 4)
-        if best is not None:
-            take(best, r.plugin, depth + 1)
-    for k, v in rec.subrecords():
-        if k == "SPLO" and len(v) == 4:
-            take(_u32(v), rec.plugin)
-    bolt, summon, heal = (0, 0.0, 0.0), 0, 0.0
-    art = {}
-    for sp in spells:
-        mag, area, mgef, first = 0.0, 0, None, True
-        key = re.sub(r"(Left|Right)Hand$", "", sp.editor_id() or "")  # (the player's spell: its look's key - magicfx)
-        for t, v in sp.subrecords():
-            if t == "EFID" and len(v) == 4:
-                mgef = lo.record(lo.global_id(sp.plugin, _u32(v)), types=("MGEF",))
-            elif t == "EFIT" and len(v) >= 12 and mgef is not None and first:
-                first = False  # (its own effect: the first - those after are perks' extras, Disintegrate's 200)
-                if (mgef.editor_id() or "").startswith("Perk"):
-                    continue
-                mag, area = struct.unpack_from("<fI", v)
-                d = mgef.sub("DATA")
-                if not d or len(d) < 88:
-                    continue
-                resist, arch, av, delivery = struct.unpack_from("<i", d, 16)[0], _u32(d, 64), struct.unpack_from("<i", d, 68)[0], _u32(d, 84)
-                element = {41: 1, 43: 2, 42: 3}.get(resist, 0)
-                if element and delivery == 2 and mag > bolt[1]:  # (aimed: a bolt, a stream, a ball)
-                    bolt = (element, mag, area * 0.3048)
-                    art["bolt"], art["held"] = key, int(_u32(d, 80) == 2)  # (held: a stream - Flames, Sparks)
-                    proj = lo.record(lo.global_id(mgef.plugin, _u32(d, 72)), types=("PROJ",)) if _u32(d, 72) else None
-                    pd = proj.sub("DATA") if proj is not None else None
-                    art["reach"] = struct.unpack_from("<f", pd, 12)[0] / UNITS_PER_METER if pd and len(pd) >= 16 else 0.0
-                elif arch == ARCH_SUMMON and _u32(d, 8) and not summon:
-                    summon = lo.global_id(mgef.plugin, _u32(d, 8))
-                elif arch == 0 and av == 24 and delivery == 0 and not (_u32(d) & 0x5):  # (Health restored on itself: not hostile, not detrimental)
-                    if mag >= heal:
-                        art["heal"] = key
-                    heal = max(heal, mag)
-                elif delivery == 0 and arch == ARCH_WARD and av == 63 and "ward" not in art:
-                    art["ward"], art["ward_mag"] = key, mag  # (its strength: spells it stops before it breaks)
-                elif delivery == 0 and arch in (ARCH_FLESH, ARCH_CLOAK):  # (the strongest of each)
-                    slot = "flesh" if arch == ARCH_FLESH else "cloak"
-                    if arch == ARCH_FLESH and av != 39:  # (Oakflesh's: armour - DamageResist)
-                        continue
-                    if mag > art.get(slot, ("", -1.0))[1]:
-                        art[slot] = (key, mag)
-    return bolt, summon, heal, art
-
     def _shouts(self, npc):
         """The shouts it knows (its spell list's SHOU: Skyrim's draugr bosses - Unrelenting Force,
         Frost Breath, Disarm): 1 force, 2 frost, 4 fire, 8 disarm."""
@@ -1101,6 +1027,80 @@ def mage_spells(lo, rec):
                                   s["rest"], {r: [p] for r, p in s["roles"].items()}, bones=s["kept"], speeds=speeds,
                                   unpaced=tuple(s["roles"]))
             self.stats["clip sets"] += 1
+
+
+def _dual_caster(lo, npc):
+    for t, v in npc.subrecords():
+        if t == "PRKR" and len(v) >= 4:
+            p = lo.record(lo.global_id(npc.plugin, _u32(v)), types=("PERK",))
+            if p is not None and (p.editor_id() or "") == "DestructionDualCasting":
+                return 1
+    return 0
+
+
+ARCH_WARD, ARCH_FLESH, ARCH_CLOAK = 32, 34, 35  # (MGEF archetypes: Skyrim's ward - WardPower -, Oakflesh's, a cloak's)
+
+
+def mage_spells(lo, rec):
+    """A spell list's (rec: the NPC, or the template its spells come from) - see Kinds._mage: the bolt,
+    the summons, the healing, then {"bolt", "heal", "ward": key, "flesh", "cloak": (key, magnitude)}."""
+    spells = []
+
+    def take(form, plugin, depth=0):
+        r = lo.record(lo.global_id(plugin, form), types=("SPEL", "LVSP"))
+        if r is None or depth > 4:
+            return
+        if r.type == "SPEL":
+            spells.append(r)
+            return
+        best = None
+        for t, v in r.subrecords():  # (a leveled list: its highest entry within reach)
+            if t == "LVLO" and len(v) >= 8 and struct.unpack_from("<H", v)[0] <= LEVEL:
+                best = _u32(v, 4)
+        if best is not None:
+            take(best, r.plugin, depth + 1)
+    for k, v in rec.subrecords():
+        if k == "SPLO" and len(v) == 4:
+            take(_u32(v), rec.plugin)
+    bolt, summon, heal = (0, 0.0, 0.0), 0, 0.0
+    art = {}
+    for sp in spells:
+        mag, area, mgef, first = 0.0, 0, None, True
+        key = re.sub(r"(Left|Right)Hand$", "", sp.editor_id() or "")  # (the player's spell: its look's key - magicfx)
+        for t, v in sp.subrecords():
+            if t == "EFID" and len(v) == 4:
+                mgef = lo.record(lo.global_id(sp.plugin, _u32(v)), types=("MGEF",))
+            elif t == "EFIT" and len(v) >= 12 and mgef is not None and first:
+                first = False  # (its own effect: the first - those after are perks' extras, Disintegrate's 200)
+                if (mgef.editor_id() or "").startswith("Perk"):
+                    continue
+                mag, area = struct.unpack_from("<fI", v)
+                d = mgef.sub("DATA")
+                if not d or len(d) < 88:
+                    continue
+                resist, arch, av, delivery = struct.unpack_from("<i", d, 16)[0], _u32(d, 64), struct.unpack_from("<i", d, 68)[0], _u32(d, 84)
+                element = {41: 1, 43: 2, 42: 3}.get(resist, 0)
+                if element and delivery == 2 and mag > bolt[1]:  # (aimed: a bolt, a stream, a ball)
+                    bolt = (element, mag, area * 0.3048)
+                    art["bolt"], art["held"] = key, int(_u32(d, 80) == 2)  # (held: a stream - Flames, Sparks)
+                    proj = lo.record(lo.global_id(mgef.plugin, _u32(d, 72)), types=("PROJ",)) if _u32(d, 72) else None
+                    pd = proj.sub("DATA") if proj is not None else None
+                    art["reach"] = struct.unpack_from("<f", pd, 12)[0] / UNITS_PER_METER if pd and len(pd) >= 16 else 0.0
+                elif arch == ARCH_SUMMON and _u32(d, 8) and not summon:
+                    summon = lo.global_id(mgef.plugin, _u32(d, 8))
+                elif arch == 0 and av == 24 and delivery == 0 and not (_u32(d) & 0x5):  # (Health restored on itself: not hostile, not detrimental)
+                    if mag >= heal:
+                        art["heal"] = key
+                    heal = max(heal, mag)
+                elif delivery == 0 and arch == ARCH_WARD and av == 63 and "ward" not in art:
+                    art["ward"], art["ward_mag"] = key, mag  # (its strength: spells it stops before it breaks)
+                elif delivery == 0 and arch in (ARCH_FLESH, ARCH_CLOAK):  # (the strongest of each)
+                    slot = "flesh" if arch == ARCH_FLESH else "cloak"
+                    if arch == ARCH_FLESH and av != 39:  # (Oakflesh's: armour - DamageResist)
+                        continue
+                    if mag > art.get(slot, ("", -1.0))[1]:
+                        art[slot] = (key, mag)
+    return bolt, summon, heal, art
 
 
 def _rigid_batches(people, female, path, node):
