@@ -154,6 +154,8 @@ def export(lo, pack):
                               [f"{e[1]:g}" for e in effects] + [f"{e[0]:g}" for e in effects] +
                               [",".join(x or "-" for x in summons)]))
     # The voice lines: each topic's info naming the shout (or power), for each player voice
+    import parallel
+    parallel.drain()  # (the people's voice files first: the shouts' are moved once made)
     d = object.__new__(Dialogue)  # (its .fuz conversion, without its export's set-up)
     d.lo, d.pack, d.converted, d.dll = lo, pack, {}, load_adpcm()
     from collections import Counter

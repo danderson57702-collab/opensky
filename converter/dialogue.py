@@ -35,6 +35,8 @@ from collections import Counter
 import av
 import numpy as np
 
+import parallel
+
 from bsa import BSA
 from extract_music import load_adpcm
 from extract_textures import SKYRIM_DATA
@@ -228,6 +230,7 @@ class Dialogue:
         self.dll = load_adpcm()
         write_font(pack)
         self.converted = {}
+        self.shared_out, self.names_out = True, set()
         self.stats = Counter()
         voice_dir = os.path.join(pack, "voice")
         os.makedirs(voice_dir, exist_ok=True)
@@ -368,34 +371,23 @@ class Dialogue:
         data = self.voices.read(path)
         if data[:4] != b"FUZE":
             return None
-        lip = _u32(data, 8)
-        container = av.open(io.BytesIO(data[12 + lip:]))
-        resampler = av.AudioResampler(format="flt", layout="mono", rate=VOICE_RATE)
-        chunks = []
-        for frame in container.decode(container.streams.audio[0]):
-            for out in resampler.resample(frame):
-                chunks.append(out.to_ndarray().reshape(-1))
-        for out in resampler.resample(None):
-            chunks.append(out.to_ndarray().reshape(-1))
-        pcm = np.concatenate(chunks) if chunks else np.zeros(1, np.float32)
-        pcm = pcm * min(3.0, VOICE_PEAK / max(float(np.abs(pcm).max()), 1e-6))
-        pcm = np.ascontiguousarray(np.clip(pcm * 32767.0, -32768, 32767).astype(np.int16))
-        frames = len(pcm)
-        blocks = (frames + VOICE_BLOCK_FRAMES - 1) // VOICE_BLOCK_FRAMES
-        block_bytes = 4 + VOICE_BLOCK_FRAMES // 2
-        body = ctypes.create_string_buffer(blocks * block_bytes)
-        self.dll.encode_channel(pcm.ctypes.data_as(ctypes.POINTER(ctypes.c_int16)), 1, frames,
-                                VOICE_BLOCK_FRAMES, body, block_bytes)
         parts = path.split("\\")
         name = f"{parts[3]}/{parts[2].rsplit('.', 1)[0]}_{parts[4].rsplit('_', 2)[1]}_{parts[4].rsplit('_', 2)[2][:-4]}.skvoc"
         os.makedirs(os.path.join(self.pack, "voice", parts[3]), exist_ok=True)
-        with open(os.path.join(self.pack, "voice", name), "wb") as f:
-            f.write(struct.pack("<4sHHIII", b"SKMU", SKVOC_VERSION, 1, VOICE_RATE, frames, VOICE_BLOCK_FRAMES))
-            f.write(body.raw)
+        final = os.path.join(self.pack, "voice", name)
         self.converted[path] = name
         self.stats["voice files"] += 1
-        self.stats["voice seconds"] += frames // VOICE_RATE
+        if getattr(self, "shared_out", False):  # (made by the pool)
+            if name in self.names_out:
+                parallel.drain()  # (the same file again: after the first)
+            self.names_out.add(name)
+            parallel.submit(_voice_job, data, final, done=self._voice_done)
+        else:
+            self._voice_done(_voice_job(data, final))
         return name
+
+    def _voice_done(self, seconds):
+        self.stats["voice seconds"] += seconds
 
     # --- per NPC ----------------------------------------------------------------------------
 
@@ -461,3 +453,35 @@ class Dialogue:
             f.write(data)
         self.stats["NPCs with lines"] += bool(lines)
         self.stats["lines"] += len(lines)
+
+
+_job_dll = None
+
+
+def _voice_job(data, final):
+    """One .fuz's bytes to a .skvoc file; its whole seconds."""
+    global _job_dll
+    if _job_dll is None:
+        _job_dll = load_adpcm()
+    lip = _u32(data, 8)
+    container = av.open(io.BytesIO(data[12 + lip:]))
+    resampler = av.AudioResampler(format="flt", layout="mono", rate=VOICE_RATE)
+    chunks = []
+    for frame in container.decode(container.streams.audio[0]):
+        for out in resampler.resample(frame):
+            chunks.append(out.to_ndarray().reshape(-1))
+    for out in resampler.resample(None):
+        chunks.append(out.to_ndarray().reshape(-1))
+    pcm = np.concatenate(chunks) if chunks else np.zeros(1, np.float32)
+    pcm = pcm * min(3.0, VOICE_PEAK / max(float(np.abs(pcm).max()), 1e-6))
+    pcm = np.ascontiguousarray(np.clip(pcm * 32767.0, -32768, 32767).astype(np.int16))
+    frames = len(pcm)
+    blocks = (frames + VOICE_BLOCK_FRAMES - 1) // VOICE_BLOCK_FRAMES
+    block_bytes = 4 + VOICE_BLOCK_FRAMES // 2
+    body = ctypes.create_string_buffer(blocks * block_bytes)
+    _job_dll.encode_channel(pcm.ctypes.data_as(ctypes.POINTER(ctypes.c_int16)), 1, frames,
+                            VOICE_BLOCK_FRAMES, body, block_bytes)
+    with open(final, "wb") as f:
+        f.write(struct.pack("<4sHHIII", b"SKMU", SKVOC_VERSION, 1, VOICE_RATE, frames, VOICE_BLOCK_FRAMES))
+        f.write(body.raw)
+    return frames // VOICE_RATE

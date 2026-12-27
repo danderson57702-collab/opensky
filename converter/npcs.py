@@ -52,6 +52,8 @@ from collections import Counter
 
 import numpy as np
 
+import parallel
+
 from actors import ActorBuilder, SKELETONS, humanoid_npcs
 from dialogue import Dialogue
 from meshes import texture_pack_name
@@ -899,6 +901,7 @@ class Exporter:
         with open(os.path.join(out_dir, "actors.txt"), "w") as f:
             f.write("".join(n + "\n" for n in names))
         print("NPCs:", dict(self.stats))
+        parallel.drain()  # (the voices' seconds are counted as they are made)
         print("dialogue:", dict(talk.stats))
 
 

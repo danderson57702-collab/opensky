@@ -41,6 +41,7 @@ import sys
 
 import numpy as np
 
+import parallel
 from meshes import VERTEX_DTYPE
 
 SKBT_VERSION = 5  # (5: each batch's world switch)
@@ -462,38 +463,52 @@ def batches_file(builders):
     return struct.pack("<4sHH", b"SKBT", SKBT_VERSION, len(builders)) + b"".join(pack_batch(b) for b in builders)
 
 
+_job = None  # (this process's models and ground)
+
+
+def _bake_cell(task):
+    global _job
+    pack, path = task
+    if _job is None:
+        _job = Models(pack), GroundHeights(pack)
+    models, ground = _job
+    out_dir = os.path.join(pack, "objects", "baked")
+    prefix = os.path.basename(path).rsplit("_", 2)[0]  # (tamriel, or a walled city's: whiterun)
+    x, y, entries = read_entries(path)
+    files = cell_bytes = 0
+    # Each variant's batches cover a quarter of the cell, so the engine can leave out
+    # what's behind you or past a level's distance by the batch, not the whole cell
+    quarters = [[], [], [], []]
+    for e in entries:
+        qx = int(e[2][0] - x * CELL_M >= CELL_M * 0.5)
+        qz = int(-e[2][2] - y * CELL_M >= CELL_M * 0.5)
+        quarters[qx + 2 * qz].append(e)
+    for group, lod in VARIANTS:
+        builders = []
+        for q in quarters:
+            if q:
+                builders += build_variant(models, q, group, lod, ground=ground)
+        data = batches_file(builders)
+        if data is None:
+            continue
+        with open(os.path.join(out_dir, f"{prefix}_{x}_{y}_{group}_{lod}.skbat"), "wb") as f:
+            f.write(data)
+        files += 1
+        cell_bytes += len(data)
+    return x, y, files, cell_bytes
+
+
 def bake(pack):
-    models = Models(pack)
+    parallel.reset()  # (new processes: they read the models as they are now)
     out_dir = os.path.join(pack, "objects", "baked")
     os.makedirs(out_dir, exist_ok=True)
     for old in glob.glob(os.path.join(out_dir, "*.skbat")):
         os.remove(old)
     files = total = 0
     worst = (0, None)
-    ground = GroundHeights(pack)
-    for path in sorted(glob.glob(os.path.join(pack, "objects", "*_*_*.skobj"))):
-        prefix = os.path.basename(path).rsplit("_", 2)[0]  # (tamriel, or a walled city's: whiterun)
-        x, y, entries = read_entries(path)
-        cell_bytes = 0
-        # Each variant's batches cover a quarter of the cell, so the engine can leave out
-        # what's behind you or past a level's distance by the batch, not the whole cell
-        quarters = [[], [], [], []]
-        for e in entries:
-            qx = int(e[2][0] - x * CELL_M >= CELL_M * 0.5)
-            qz = int(-e[2][2] - y * CELL_M >= CELL_M * 0.5)
-            quarters[qx + 2 * qz].append(e)
-        for group, lod in VARIANTS:
-            builders = []
-            for q in quarters:
-                if q:
-                    builders += build_variant(models, q, group, lod, ground=ground)
-            data = batches_file(builders)
-            if data is None:
-                continue
-            with open(os.path.join(out_dir, f"{prefix}_{x}_{y}_{group}_{lod}.skbat"), "wb") as f:
-                f.write(data)
-            files += 1
-            cell_bytes += len(data)
+    paths = sorted(glob.glob(os.path.join(pack, "objects", "*_*_*.skobj")))
+    for x, y, n, cell_bytes in parallel.ordered(_bake_cell, [(pack, p) for p in paths]):
+        files += n
         total += cell_bytes
         worst = max(worst, (cell_bytes, (x, y)))
     print(f"baked {files} cell batch files, {total / 1e6:.0f} MB (largest cell {worst[1]}: {worst[0] / 1e6:.1f} MB)")

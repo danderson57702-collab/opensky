@@ -39,6 +39,8 @@ from collections import Counter
 
 import numpy as np
 
+import parallel
+
 import animations
 import interiors
 import items
@@ -704,16 +706,24 @@ class ModelConverter:
         if sub["texture"] in self.textures_done:
             return
         self.textures_done.add(sub["texture"])
-        try:
-            data = find(self.tex_archives, sub["source"])
-        except KeyError:
+        key = sub["source"].lower().replace("/", "\\")
+        if not any(key in a.entries for a in self.tex_archives):
             self.stats["missing textures"] += 1
             return
-        alpha_test = bool(sub["flags"] & 1)
-        sktex, _preview = convert(data, max_size=texture_budget(sub["source"]),
-                                  keep_alpha=alpha_test, alpha_test=alpha_test, cut=sub.get("cut", 0))
-        with open(os.path.join(self.pack, "textures", sub["texture"] + ".sktex"), "wb") as f:
-            f.write(sktex)
+        parallel.submit(_texture_job, self.pack, sub["texture"], sub["source"], bool(sub["flags"] & 1), sub.get("cut", 0))
+
+
+_job_archives = None
+
+
+def _texture_job(pack, texture, source, alpha_test, cut):
+    global _job_archives
+    if _job_archives is None:
+        _job_archives = open_texture_archives()
+    sktex, _preview = convert(find(_job_archives, source), max_size=texture_budget(source),
+                              keep_alpha=alpha_test, alpha_test=alpha_test, cut=cut)
+    with open(os.path.join(pack, "textures", texture + ".sktex"), "wb") as f:
+        f.write(sktex)
 
 
 LOCKPICK_MODELS = ("interface\\lockpicking\\lockpickshiv01.nif", "interface\\lockpicking\\lockpick01.nif")

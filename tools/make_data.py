@@ -252,8 +252,9 @@ def _music(pack):
 
 def _archives(pack):
     import pack_archives
+    import parallel
     for folder in pack_archives.FOLDERS:
-        pack_archives.pack_folder(pack, folder)
+        pack_archives.pack_folder(pack, folder, parallel.pool())
 
 
 STEPS = [("land", "The land (about 10 minutes)", _terrain),
@@ -332,6 +333,11 @@ def selftest():
     import title, extract_terrain, pack_archives, reexport, chargen, gear, races, crime, companions, thieves, gametext  # noqa
     import extract_music
     from textures import convert_image
+    import parallel
+    blocks = [bytes([n]) * 64 for n in range(32)]
+    assert list(parallel.ordered(pack_archives.regroup, blocks)) == [pack_archives.regroup(b) for b in blocks], \
+        "the worker processes"
+    parallel.reset()
     dll = extract_music.load_adpcm()
     t = np.arange(extract_music.RATE, dtype=np.float32) / extract_music.RATE
     wave = (np.sin(t * 440 * 2 * np.pi) * 12000).astype(np.int16)
@@ -823,6 +829,8 @@ def make(data, root, fresh=False):
             say(f"\n[{i + 1}/{len(STEPS) + 1}] {title}")
         t = time.time()
         step(work)
+        import parallel
+        parallel.reset()  # (every file written before the step counts as done)
         redone = True
         world_redone = world_redone or key in ("world", "grass")  # (each writes the model table the menus' step appends to)
         _open(os.path.join(done_dir, key), "w").write(f"v{STEP_VERSIONS.get(key, 1)} " + time.strftime("%Y-%m-%d %H:%M\n"))
@@ -843,6 +851,8 @@ This data is your own copy's: for your own Vita only - please don't pass it on."
 
 
 if __name__ == "__main__":
+    import multiprocessing
+    multiprocessing.freeze_support()  # (the one-file program: a worker process starts here too, and must not run the installer)
     try:
         main()
     except SystemExit as e:

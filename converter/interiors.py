@@ -63,6 +63,8 @@ from collections import Counter, deque
 
 import numpy as np
 
+import parallel
+
 from bake_cells import LOD_FULL, Models, batches_file, build_variant
 from extract_textures import find
 from items import ITEM_TYPES
@@ -1185,26 +1187,11 @@ class Exporter:
         """Bakes the exported interiors (after models.txt is written: the bake reads the
         converted models)."""
         out_dir = os.path.join(pack, "interiors")
-        models = Models(pack)
+        parallel.reset()
+        baked = parallel.ordered(_bake_tiles, [(pack, p[5], p[4], p[12][0]) for p in self._pending])
         for eid, c, entries, doors, light, parsed, swings, containers, loose, acts, furniture, traps, rooms in self._pending:
-            tiles = {}
             room_boxes, portals, links = rooms
-            for p in parsed:
-                # (in its room, its tile: a room out of sight - behind its portals - isn't drawn)
-                key = (_room_of(room_boxes, p[2]), int(np.floor(p[2][0] / TILE_M)), int(np.floor(p[2][2] / TILE_M)))
-                tiles.setdefault(key, []).append(p)
-            tile_data, lo_all, hi_all = [], np.full(3, np.inf), np.full(3, -np.inf)
-            for key, tile_entries in sorted(tiles.items()):
-                builders = build_variant(models, tile_entries, None, LOD_FULL, light=light, lighten=True) if light else \
-                    build_variant(models, tile_entries, None, LOD_FULL, lighten=True)
-                pts = [part[0] for b in builders for part in b.parts]
-                data = batches_file(builders)
-                if data is None or not pts:
-                    continue
-                allp = np.concatenate(pts)
-                lo, hi = allp.min(0), allp.max(0)
-                lo_all, hi_all = np.minimum(lo_all, lo), np.maximum(hi_all, hi)
-                tile_data.append(struct.pack("<6fiI", *lo, *hi, key[0], len(data)) + data + b"\0" * (-len(data) % 4))
+            tile_data, lo_all, hi_all = next(baked)
             if not tile_data:
                 lo_all = hi_all = np.zeros(3)
             name = self._name_for(c).encode("cp1252", "replace")[:255]
@@ -1232,6 +1219,7 @@ class Exporter:
                 f.write(head + body)
             self.stats["tiles"] += len(tile_data)
         self._pending = []
+        parallel.reset()
         print("interiors:", dict(self.stats))
 
     def _rooms(self, refs):
@@ -1284,3 +1272,33 @@ class Exporter:
         full = rec.sub("FULL")
         text = self.strings.get(rec.plugin, _u32(full), "strings") if full and len(full) == 4 else ""
         return text or rec.editor_id()
+
+
+_job_models = None
+
+
+def _bake_tiles(task):
+    """One interior's tiles: ([each tile's bytes], their lowest corner, their highest)."""
+    global _job_models
+    pack, parsed, light, room_boxes = task
+    if _job_models is None:
+        _job_models = Models(pack)
+    models = _job_models
+    tiles = {}
+    for p in parsed:
+        # (in its room, its tile: a room out of sight - behind its portals - isn't drawn)
+        key = (_room_of(room_boxes, p[2]), int(np.floor(p[2][0] / TILE_M)), int(np.floor(p[2][2] / TILE_M)))
+        tiles.setdefault(key, []).append(p)
+    tile_data, lo_all, hi_all = [], np.full(3, np.inf), np.full(3, -np.inf)
+    for key, tile_entries in sorted(tiles.items()):
+        builders = build_variant(models, tile_entries, None, LOD_FULL, light=light, lighten=True) if light else \
+            build_variant(models, tile_entries, None, LOD_FULL, lighten=True)
+        pts = [part[0] for b in builders for part in b.parts]
+        data = batches_file(builders)
+        if data is None or not pts:
+            continue
+        allp = np.concatenate(pts)
+        lo, hi = allp.min(0), allp.max(0)
+        lo_all, hi_all = np.minimum(lo_all, lo), np.maximum(hi_all, hi)
+        tile_data.append(struct.pack("<6fiI", *lo, *hi, key[0], len(data)) + data + b"\0" * (-len(data) % 4))
+    return tile_data, lo_all, hi_all

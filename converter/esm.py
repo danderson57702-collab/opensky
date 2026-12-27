@@ -5,6 +5,8 @@ Only what world conversion needs: an index of a worldspace's exterior cells
 form ID for lookups such as LTEX -> TXST -> texture path.
 """
 import math
+import array
+import bisect
 import struct
 import zlib
 
@@ -167,20 +169,37 @@ class ESM:
         """{local ref form id: ref Record} of the placed references (and people) whose object ids (the low 24
         bits) are these, wherever they are (worlds,
         interiors; disabled ones too: merchants' chests are kept out of sight so)."""
-        out = {}
+        if getattr(self, "_ref_index", None) is None:
+            self._ref_index = self._index_refs()
+        lows, fids, offsets = self._ref_index
+        hits = []
+        for low in set(local_ids):
+            i = bisect.bisect_left(lows, low)
+            found = {}  # form id -> [its first offset, its last]
+            while i < len(lows) and lows[i] == low:
+                found.setdefault(fids[i], [offsets[i], 0])[1] = offsets[i]
+                i += 1
+            hits += [(first, fid, last) for fid, (first, last) in found.items()]
+        return {fid: self._record_at(last)[0] for _first, fid, last in sorted(hits)}  # (in the file's order)
+
+    def _index_refs(self):
+        """(object ids sorted, their form ids, their offsets) of every placed reference: the file read through once."""
+        entries = []
         for label, start, size in self._top_groups():
             if label not in ("WRLD", "CELL"):
                 continue
             o, end = start + 24, start + size
             while o < end:
-                if bytes(self.d[o:o + 4]) == b"GRUP":
+                rtype, rsize, _f, form_id = HEADER.unpack_from(self.d, o)[:4]
+                if rtype == b"GRUP":
                     o += 24  # (every group inside: descended into)
                     continue
-                rtype, rsize, _f, form_id = HEADER.unpack_from(self.d, o)[:4]
-                if rtype in (b"REFR", b"ACHR") and form_id & 0xFFFFFF in local_ids:  # (by object id: any master's; placed people too)
-                    out[form_id] = self._record_at(o)[0]
+                if rtype in (b"REFR", b"ACHR"):
+                    entries.append((form_id & 0xFFFFFF, o, form_id))
                 o += 24 + rsize
-        return out
+        entries.sort()
+        return (array.array("I", [e[0] for e in entries]), array.array("I", [e[2] for e in entries]),
+                array.array("Q", [e[1] for e in entries]))
 
     def interior_refs(self):
         """{local ref form id: (local interior cell form id, ref Record)} for every reference
